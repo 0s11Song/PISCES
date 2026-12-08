@@ -1,0 +1,214 @@
+--- a/src/cuda.cu
++++ b/src/cuda.cu
+@@ -363,7 +363,7 @@
+     }
+ };
+ 
+-template <bool IncludeOne, bool Store, typename T>
++template <bool IncludeOne, bool Store, typename T, int Stride = 32, bool Preload = false>
+ __device__ __forceinline__ T rolling_profile_score(const T *profile, T *prefix, int lane, int n,
+                                                     double invsigma, const double *shape, int &best_w)
+ {
+@@ -371,8 +371,8 @@
+     T p = 0;
+     if constexpr (Store) prefix[lane] = 0;
+     auto advance = [&](int i) {
+-        p = cs_dadd(p, profile[i - 1]);
+-        if constexpr (Store) prefix[i * 32 + lane] = p;
++        p = cs_dadd(p, Preload ? prefix[i * Stride + lane] : profile[i - 1]);
++        if constexpr (Store) prefix[i * Stride + lane] = p;
+         return p;
+     };
+     peak.template push<1>(advance(1));
+@@ -383,8 +383,8 @@
+     peak.template push<6>(advance(6));
+ #pragma unroll 2
+     for (int i = 7; i <= n; ++i) {
+-        p = cs_dadd(p, profile[i - 1]);
+-        if constexpr (Store) prefix[i * 32 + lane] = p;
++        p = cs_dadd(p, Preload ? prefix[i * Stride + lane] : profile[i - 1]);
++        if constexpr (Store) prefix[i * Stride + lane] = p;
+         peak.push(p);
+     }
+     const T total = p;
+@@ -400,7 +400,7 @@
+     return peak.score(n, total, invsigma, shape, best_w);
+ }
+ 
+-template <int FixedK, typename T>
++template <int FixedK, typename T, int Stride = 32>
+ __device__ __forceinline__ T rolling_fold_score(const T *p, int lane, int k, int nk, T origin,
+                                                  T invk, double invsigma, const double *shape,
+                                                  int &best_w)
+@@ -411,7 +411,7 @@
+         T sum = 0;
+         constexpr int unroll_k = FixedK ? FixedK : 4;
+ #pragma unroll (unroll_k)
+-        for (int q = 0; q < k; ++q) sum = cs_dadd(sum, p[(i + q * nk) * 32 + lane]);
++        for (int q = 0; q < k; ++q) sum = cs_dadd(sum, p[(i + q * nk) * Stride + lane]);
+         return cs_dmul(cs_dsub(sum, origin), invk);
+     };
+     const T a = prefix_at(1), b = prefix_at(2), c = prefix_at(3);
+@@ -452,7 +452,7 @@
+ 
+ /* A compile-time k gives ptxas constant strides and loop lengths for the common
+  * H=120 folds. FixedK=0 handles every other fold with the descriptor's shape. */
+-template <int FixedK, bool Rolling, typename T>
++template <int FixedK, bool Rolling, typename T, int Stride = 32>
+ static __device__ __forceinline__ void score_folded_profile(
+     const FoldK &fold, const T *ps, T *pf, int lane, int j, const int *widths,
+     const double *shapes, int *counters, CandRec<T> *records, int capacity)
+@@ -464,10 +464,10 @@
+     T origin = (T)0;
+ #pragma unroll (unroll_k)
+     for (int q = 0; q < k; q++)
+-        origin = cs_dadd(origin, ps[(q * nk) * 32 + lane]);
++        origin = cs_dadd(origin, ps[(q * nk) * Stride + lane]);
+     int best_w = 0;
+     if constexpr (Rolling) {
+-        const T best = rolling_fold_score<FixedK>(ps, lane, k, nk, origin, invk,
++        const T best = rolling_fold_score<FixedK, T, Stride>(ps, lane, k, nk, origin, invk,
+                                                  fold.invsigma, shapes + fold.soff, best_w);
+         emit_metric(j, best_w, best, counters + fold.slot,
+                     records + (long long)fold.slot * capacity, capacity, fold.cut);
+@@ -479,22 +479,22 @@
+         T sum = (T)0;
+ #pragma unroll (unroll_k)
+         for (int q = 0; q < k; q++)
+-            sum = cs_dadd(sum, ps[(m + q * nk) * 32 + lane]);
+-        pf[m * 32 + lane] = cs_dmul(cs_dsub(sum, origin), invk);
++            sum = cs_dadd(sum, ps[(m + q * nk) * Stride + lane]);
++        pf[m * Stride + lane] = cs_dmul(cs_dsub(sum, origin), invk);
+     }
+-    const T total = pf[nk * 32 + lane];
++    const T total = pf[nk * Stride + lane];
+     for (int u = 1; u <= fold.wmax; u++)
+-        pf[(nk + u) * 32 + lane] = cs_dadd(total, pf[u * 32 + lane]);
++        pf[(nk + u) * Stride + lane] = cs_dadd(total, pf[u * Stride + lane]);
+ 
+     T best = (T)(-INFINITY);
+     for (int i = 0; i < fold.nw; i++) {
+         const int w = widths[fold.woff + i];
+         const T duty = cs_ddiv((T)w, (T)nk);
+         const T invsw = (T)(fold.invsigma * shapes[fold.soff + i]);
+-        T peak = cs_dsub(pf[w * 32 + lane], pf[lane]);
++        T peak = cs_dsub(pf[w * Stride + lane], pf[lane]);
+ #pragma unroll 4
+         for (int phase = 1; phase < nk; phase++) {
+-            const T value = cs_dsub(pf[(phase + w) * 32 + lane], pf[phase * 32 + lane]);
++            const T value = cs_dsub(pf[(phase + w) * Stride + lane], pf[phase * Stride + lane]);
+             if (value > peak) peak = value;
+         }
+         const T metric = cs_dmul(cs_dsub(peak, cs_dmul(duty, total)), invsw);
+@@ -580,7 +580,7 @@
+ 
+ /* The serial prefix is shared; independent harmonic branches can score it
+  * concurrently without changing the arithmetic or the tie-breaking order. */
+-template <int Warps>
++template <int Warps, bool Preload = false>
+ __global__ void fold_metric_branch_kernel(const float *__restrict__ profs, int n,
+     const FoldK *__restrict__ dk, int ndk, const int *__restrict__ widths,
+     const double *__restrict__ shapes, float base_invsigma,
+@@ -590,9 +590,20 @@
+     extern __shared__ float ps[];
+     const int b = threadIdx.x & 31, warp = threadIdx.x >> 5;
+     const int j = blockIdx.x * 32 + b;
++    constexpr int Stride = Preload ? 33 : 32;
++    if constexpr (Preload) {
++        // Cooperative coalesced reads, pad the prefix rows to avoid bank conflicts.
++        const int first = blockIdx.x * 32;
++        for (int i = threadIdx.x; i < 32 * H120_BINS; i += Warps * 32) {
++            const int row = i / H120_BINS, phase = i % H120_BINS;
++            if (first + row < n)
++                ps[(phase + 1) * Stride + row] = profs[(long long)first * H120_BINS + i];
++        }
++        __syncthreads();
++    }
+     if (warp == 0 && j < n) {
+         int best_w = 0;
+-        const float best = rolling_profile_score<true, true>(
++        const float best = rolling_profile_score<true, true, float, Stride, Preload>(
+             profs + (long long)j * H120_BINS, ps, b, H120_BINS,
+             base_invsigma, base_shape, best_w);
+         emit_metric(j, best_w, best, counters, records, rstride, base_cut);
+@@ -603,16 +614,16 @@
+         const FoldK f = dk[t];
+         if (j >= f.nvalid) continue;
+         switch (f.k) {
+-        case 2: score_folded_profile<2, true, float>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
+-        case 3: score_folded_profile<3, true, float>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
+-        case 4: score_folded_profile<4, true, float>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
+-        case 5: score_folded_profile<5, true, float>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
+-        case 6: score_folded_profile<6, true, float>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
+-        case 8: score_folded_profile<8, true, float>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
+-        case 10: score_folded_profile<10, true, float>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
+-        case 12: score_folded_profile<12, true, float>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
++        case 2: score_folded_profile<2, true, float, Stride>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
++        case 3: score_folded_profile<3, true, float, Stride>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
++        case 4: score_folded_profile<4, true, float, Stride>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
++        case 5: score_folded_profile<5, true, float, Stride>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
++        case 6: score_folded_profile<6, true, float, Stride>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
++        case 8: score_folded_profile<8, true, float, Stride>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
++        case 10: score_folded_profile<10, true, float, Stride>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
++        case 12: score_folded_profile<12, true, float, Stride>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
+         }
+-        score_folded_profile<0, true, float>(f, ps, nullptr, b, j, widths, shapes,
++        score_folded_profile<0, true, float, Stride>(f, ps, nullptr, b, j, widths, shapes,
+             counters, records, rstride);
+     }
+ }
+@@ -826,6 +837,7 @@
+     const SearchParams *p;
+     int device;
+     int interp_mode, branch_warps;
++    bool preload_score;
+     int Nprof;
+     int ndec;
+     long long total, nchunks;
+@@ -1422,12 +1434,16 @@
+         const int arch = prop.major * 10 + prop.minor;
+         if (arch == 60 || arch == 61 || arch == 75) {
+             S->interp_mode = 8;
+-            S->branch_warps = arch == 60 ? 4 : 8;
++            S->branch_warps = 8;
++            // Pascal benefits from cooperative, coalesced profile reads.
++            S->preload_score = arch == 60 || arch == 61;
+         }
+         const char *interp = getenv("COH_INTERP_MODE");
+         const char *branches = getenv("COH_BRANCH_WARPS");
++        const char *preload = getenv("COH_SCORE_PRELOAD");
+         if (interp) S->interp_mode = atoi(interp);
+         if (branches) S->branch_warps = atoi(branches);
++        if (preload) S->preload_score = atoi(preload) != 0;
+         if ((long long)shmem > (long long)prop.sharedMemPerBlockOptin) {
+             fprintf(stderr, "Error: metric kernel needs %zu bytes of shared memory "
+                             "but device %d allows %zu\n", shmem, device,
+@@ -1444,7 +1460,8 @@
+ 
+     S->crafts_cache = build_crafts_chunk_cache(*S, ft);
+     if (S->crafts_cache && ctx.rolling_width && S->branch_warps)
+-        fprintf(stderr, "[coherent] independent fold branches: %d warps\n", S->branch_warps);
++        fprintf(stderr, "[coherent] independent fold branches: %d warps, preload %d\n",
++                S->branch_warps, int(S->preload_score));
+     return S;
+     } catch (const GpuFailure &) {
+         cs_gpu_session_free(S);
+@@ -1486,6 +1503,7 @@
+     const CraftsChunkCache *cache = S->crafts_cache;
+     const int interp_mode = S->interp_mode;
+     const int branch_mode = cache ? S->branch_warps : 0;
++    const bool preload_score = cache && S->preload_score;
+     // chunk_starts() takes the union of harmonic-change trials and regular
+     // block boundaries. For a multiple of 4096, every current chunk begins
+     // on a reference boundary. Only interior multiples of 4096 can be missing.
+@@ -1792,7 +1810,9 @@
+                     auto branched = branch_mode == 2 ? fold_metric_branch_kernel<2> :
+                                     branch_mode == 4 ? fold_metric_branch_kernel<4> :
+                                                        fold_metric_branch_kernel<8>;
+-                    branched<<<grid_f, branch_mode * 32, shared, stm>>>(
++                    if (preload_score) branched = branch_mode == 2 ? fold_metric_branch_kernel<2, true> :
++                        branch_mode == 4 ? fold_metric_branch_kernel<4, true> : fold_metric_branch_kernel<8, true>;
++                    branched<<<grid_f, branch_mode * 32, preload_score ? (size_t)(ctx.nbins+1)*33*sizeof(float) : shared, stm>>>(
+                         (const float *)ctx.d_profs[s], n, ctx.d_fold[s], nfd_tot,
+                         ctx.d_foldw, ctx.d_fshape[s], base_inv_f32, ctx.d_shape_base[s],
+                         ctx.d_counts[s], (CandRec<float> *)ctx.d_records[s], ctx.Nprof, base_cut);

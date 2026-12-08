@@ -1,0 +1,28 @@
+# CRAFTS DSPSR -> CLFD -> PDMP binary post-fold screening.
+#
+# All `*_exclusive` boundaries use a strict comparison.  For example,
+# beta must be strictly below 0.2 and a duty cycle of exactly 0.15 is not
+# classified as slow/broad.  Mount another YAML file and pass it through
+# --screening-config to tune a particular observation without rebuilding.
+
+version: 1
+name: crafts_paper_pass
+
+ordinary:
+  min_fold_snr: 7.8
+
+msp:
+  period_min_ms_inclusive: 1.0
+  period_max_ms_exclusive: 10.0
+  min_fold_snr: 9.5
+
+slow_broad:
+  period_min_ms_exclusive: 100.0
+  duty_cycle_min_exclusive: 0.15
+  min_fold_snr: 9.2
+
+physical:
+  min_fold_dm: 2.0
+  max_beta_exclusive: 0.2
+  max_gamma_exclusive: 1.0
+  max_eta_exclusive: 1.0

@@ -1,0 +1,673 @@
+--- a/src/cuda.cu
++++ b/src/cuda.cu
+@@ -183,18 +183,39 @@
+         store_cplx(&ftprofs[local * (long long)(nh + 1) + h], xr, xi);
+ }
+ 
++struct InterpTile {
++    const ActiveEntry *entries;
++    const InterpGroup *groups;
++    int offset, n, group, ngroups, tile, nactive, first_lane;
++};
++
+ /* One block interpolates a tile of harmonics for the same 32 trials.
+  * Transpose the small tile in shared memory so global stores are contiguous. */
+-template <int H>
++template <int H, bool Batched = false>
+ __global__ void interp_tiled_kernel(float2 *__restrict__ ftprofs,
+     const float2 *__restrict__ amps, long long namps, int nh, long long t0, int n,
+     const GpuPlan *__restrict__ plans, const ActiveEntry *__restrict__ entries,
+-    long long g0, int ngroups, int nactive, const InterpGroup *__restrict__ cached)
++    long long g0, int ngroups, int nactive, const InterpGroup *__restrict__ cached,
++    const InterpTile *__restrict__ tiles = nullptr)
+ {
++    int tile = blockIdx.y, group = blockIdx.x;
++    if constexpr (Batched) {
++        const InterpTile job = tiles[blockIdx.x];
++        ftprofs += (long long)job.offset * (nh + 1);
++        n = job.n;
++        tile = job.tile;
++        group = job.group;
++        t0 = job.first_lane;
++        g0 = 0;
++        ngroups = job.ngroups;
++        nactive = job.nactive;
++        entries = job.entries;
++        cached = job.groups;
++    }
+     __shared__ float2 stage[H][33];
+     __shared__ int harmonics[H];
+     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+-    const int aih = blockIdx.y * H + w, group = blockIdx.x;
++    const int aih = tile * H + w;
+     if (aih < nactive) {
+         const int h = entries[aih].h;
+         if (lane == 0) harmonics[w] = h;
+@@ -217,7 +238,7 @@
+     __syncthreads();
+     const int slot = threadIdx.x % H, trial = threadIdx.x / H;
+     const long long local = (g0 + group) * CS_DIRECT_GROUP_V + trial - t0;
+-    if (blockIdx.y * H + slot < nactive && local >= 0 && local < n)
++    if (tile * H + slot < nactive && local >= 0 && local < n)
+         ftprofs[local * (long long)(nh + 1) + harmonics[slot]] = stage[slot][trial];
+ }
+ 
+@@ -815,6 +836,11 @@
+     size_t fold_shared;  /* dynamic shared bytes for fold_metric_kernel */
+ };
+ 
++struct BatchRange {
++    int first, last, rows;
++    size_t tile_start, tile_count;
++};
++
+ struct CraftsChunkCache {
+     std::vector<int> active;
+     std::vector<uint8_t> filled;
+@@ -823,8 +849,22 @@
+     int *zero_cols = nullptr;
+     InterpGroup *interp = nullptr;
+     std::vector<size_t> interp_offsets;
++    std::vector<BatchRange> batches;
++    InterpTile *tiles = nullptr;
++    double *device_shapes = nullptr;
++    int max_regions = 0;
++    int *device_counts[CS_GPU_NST] = {};
++    int *host_counts[CS_GPU_NST] = {};
++    FoldK *host_folds[CS_GPU_NST] = {};
+ 
+     ~CraftsChunkCache() {
++        if (tiles) cudaFree(tiles);
++        if (device_shapes) cudaFree(device_shapes);
++        for (int s = 0; s < CS_GPU_NST; ++s) {
++            if (device_counts[s]) cudaFree(device_counts[s]);
++            if (host_counts[s]) cudaFreeHost(host_counts[s]);
++            if (host_folds[s]) cudaFreeHost(host_folds[s]);
++        }
+         if (entries) cudaFree(entries);
+         if (zero_cols) cudaFree(zero_cols);
+         if (interp) cudaFree(interp);
+@@ -837,7 +877,7 @@
+     const SearchParams *p;
+     int device;
+     int interp_mode, branch_warps;
+-    bool preload_score;
++    bool preload_score, merge_chunks;
+     int Nprof;
+     int ndec;
+     long long total, nchunks;
+@@ -1033,14 +1073,16 @@
+ template <typename T>
+ static void launch_metric(GpuCtx *ctx, int s, int slot, int nbins, int n,
+                           int *d_widths, int nw, int wmax, T invsigma,
+-                          double *d_shape, const MetricCut &cut)
++                          const double *d_shape, const MetricCut &cut,
++                          int row_offset = 0, int *counts = nullptr)
+ {
+     if (n <= 0) return;
+     const T *profs = (T *)ctx->d_profs[s];
+     if (slot != 0) profs = (const T *)ctx->decims[slot - 1].d_dprofs[s];
+-    int *counter = ctx->d_counts[s] + slot;
++    profs += (size_t)row_offset * nbins;
++    int *counter = (counts ? counts : ctx->d_counts[s]) + slot;
+     CandRec<T> *rec = (CandRec<T> *)ctx->d_records[s] +
+-                      (size_t)slot * ctx->Nprof;
++                      (size_t)slot * ctx->Nprof + row_offset;
+     if constexpr (std::is_same<T, float>::value) {
+         if (slot == 0 && nbins == H120_BINS) {
+             const size_t shared = (size_t)H120_WARPS * ((nbins + wmax + 1) | 1) * sizeof(float);
+@@ -1182,6 +1224,53 @@
+                 }
+             }
+         }
++        if (session.merge_chunks && cache->interp && session.interp_mode == 8 &&
++            ctx.rolling_width && session.nchunks > 1) {
++            std::vector<InterpTile> tiles;
++            for (int first = 0; first < (int)chunks;) {
++                int last = first + 1;
++                const long long origin = session.cstarts[first];
++                const auto end = [&](int region) {
++                    return region < (int)chunks ? session.cstarts[region] : session.total;
++                };
++                while (last < (int)chunks && end(last + 1) - origin <= session.Nprof)
++                    ++last;
++                const size_t tile_start = tiles.size();
++                for (int c = first; c < last; ++c) {
++                    const long long begin = session.cstarts[c];
++                    const int n = (int)(end(c + 1) - begin);
++                    const int offset = (int)(begin - origin);
++                    const int ng = (end(c + 1) - 1) / CS_DIRECT_GROUP_V - begin / CS_DIRECT_GROUP_V + 1;
++                    const int active = cache->active[c];
++                    for (int tile = 0; tile < (active + 7) / 8; ++tile)
++                        for (int group = 0; group < ng; ++group)
++                            tiles.push_back({cache->entries + c * ctx.nh,
++                                cache->interp + cache->interp_offsets[c], offset, n, group, ng,
++                                tile, active, (int)(begin % CS_DIRECT_GROUP_V)});
++                }
++                cache->batches.push_back({first, last, (int)(end(last) - origin),
++                                          tile_start, tiles.size() - tile_start});
++                cache->max_regions = std::max(cache->max_regions, last - first);
++                first = last;
++            }
++            // Don't create device buffers if the harmonic boundaries already
++            // occupy one launch each.
++            if (cache->max_regions > 1 && !tiles.empty()) {
++                cache->tiles = upload_array(tiles.data(), tiles.size());
++                cache->device_shapes = upload_array(cache->shapes.data(), cache->shapes.size());
++                const size_t count_bytes = cache->max_regions * branches * sizeof(int);
++                for (int s = 0; s < CS_GPU_NST; ++s) {
++                    CS_CUDA(cudaMalloc((void **)&cache->device_counts[s], count_bytes));
++                    CS_CUDA(cudaMallocHost((void **)&cache->host_counts[s], count_bytes));
++                    CS_CUDA(cudaMallocHost((void **)&cache->host_folds[s],
++                        (size_t)cache->max_regions * session.ndec * sizeof(FoldK)));
++                }
++                fprintf(stderr, "[coherent] merged CUDA batches: %zu for %zu harmonic regions\n",
++                        cache->batches.size(), chunks);
++            } else {
++                cache->batches.clear();
++            }
++        }
+         return cache.release();
+     } catch (const std::bad_alloc &) {
+         return nullptr;
+@@ -1438,6 +1527,10 @@
+             // Pascal benefits from cooperative, coalesced profile reads.
+             S->preload_score = arch == 60 || arch == 61;
+         }
++        const char *merge = getenv("COH_MERGE_CHUNKS");
++        S->merge_chunks = merge ? atoi(merge) != 0 :
++            arch == 60 || arch == 61 || arch == 75 || arch == 86;
++        if (S->merge_chunks) S->interp_mode = 8;
+         const char *interp = getenv("COH_INTERP_MODE");
+         const char *branches = getenv("COH_BRANCH_WARPS");
+         const char *preload = getenv("COH_SCORE_PRELOAD");
+@@ -1573,68 +1666,59 @@
+         input_amps = (const float2 *)ctx.d_amps;
+     }
+ 
+-    /* Per-chunk launch.  Everything a chunk touches is indexed by its stream
+-     * slot s = c % CS_GPU_NST, so chunk c and chunk c+1 run concurrently; the
+-     * host only waits for chunk c - CS_GPU_NST before reusing its slot. */
+-
+-    /* Read back one chunk's counts/records and push its candidates.  Uses only
+-     * values that survive unchanged from the launch (rstart, k, Hk), so the
+-     * candidate order and arithmetic match the single-stream driver. */
+-
+-    for (long long c = 0; c < nchunks; c++) {
+-        const int s = (int)(c % CS_GPU_NST);
+-        cudaStream_t stm = ctx.st[s];
+-
+-        if (c >= CS_GPU_NST) {
+-            /* The slot's previous chunk is complete; harvest its results. */
+-            CS_CUDA(cudaEventSynchronize(ctx.ev[s]));
+-            const long long cp = c - CS_GPU_NST;
+-            const int sp = (int)(cp % CS_GPU_NST);
+-            int cnts[64];
+-            { int sl; for (sl = 0; sl <= ndec && sl < 64; sl++) {
+-                cnts[sl] = ctx.h_counts[sp][sl];
+-                if (cnts[sl] > Nprof) cnts[sl] = Nprof;
+-            } }
+-            { int sl; for (sl = 0; sl <= ndec && sl < 64; sl++) {
+-                int cnt = cnts[sl];
++    const bool merged = cache && !cache->batches.empty();
++    const long long launches = merged ? (long long)cache->batches.size() : nchunks;
++    const int count_stride = ndec + 1;
++    const auto region_end = [&](long long c) { return c < nchunks ? cstarts[c] : total; };
++    const auto harvest = [&](long long batch_index) {
++        const int s = batch_index % CS_GPU_NST;
++        const long long first = merged ? cache->batches[batch_index].first : batch_index;
++        const long long last = merged ? cache->batches[batch_index].last : first + 1;
++        const int *counts = merged ? cache->host_counts[s] : ctx.h_counts[s];
++        CS_CUDA(cudaEventSynchronize(ctx.ev[s]));
++        for (long long c = first; c < last; ++c) {
++            const int offset = (int)(cstarts[c] - cstarts[first]);
++            const int n = (int)(region_end(c + 1) - cstarts[c]);
++            for (int sl = 0; sl <= ndec && sl < 64; ++sl) {
++                const int cnt = std::min(counts[(c - first) * count_stride + sl], n);
+                 if (cnt <= 0) continue;
+-                char *base = (char *)ctx.h_records[sp] +
+-                             (size_t)sl * Nprof * ctx.rec_size;
++                char *base = (char *)ctx.h_records[s] +
++                             ((size_t)sl * Nprof + offset) * ctx.rec_size;
+                 CandRec<float> *rf = (CandRec<float> *)base;
+                 CandRec<double> *rd = (CandRec<double> *)base;
+                 if (ctx.is_f64) qsort(rd, (size_t)cnt, ctx.rec_size, rec_cmp_d);
+                 else qsort(rf, (size_t)cnt, ctx.rec_size, rec_cmp_f);
+-                int kh = ctx.nh;
+-                double kmul = 1.0;
+-                if (sl != 0) {
+-                    kh = ctx.decims[sl - 1].Hk;
+-                    kmul = (double)ctx.decims[sl - 1].k;
+-                }
+-                { int q; for (q = 0; q < cnt; q++) {
+-                    int j = ctx.is_f64 ? rd[q].j : rf[q].j;
+-                    double metric = ctx.is_f64 ? rd[q].m : (double)rf[q].m;
++                const int kh = sl != 0 ? ctx.decims[sl - 1].Hk : ctx.nh;
++                const double kmul = sl != 0 ? (double)ctx.decims[sl - 1].k : 1.0;
++                for (int q = 0; q < cnt; ++q) {
++                    const int j = ctx.is_f64 ? rd[q].j : rf[q].j;
++                    const double metric = ctx.is_f64 ? rd[q].m : (double)rf[q].m;
+                     if (!(metric > threshold)) continue;
+-                    double rfreq = trial_r(cstarts[cp], j);
+-                    double rsel = kmul != 1.0 ? kmul * rfreq : rfreq;
+-                    if (sl != 0) {
+-                        if (!(rsel < nyq)) continue;
+-                    }
++                    const double rfreq = trial_r(cstarts[c], j);
++                    const double rsel = kmul != 1.0 ? kmul * rfreq : rfreq;
++                    if (sl != 0 && !(rsel < nyq)) continue;
+                     Candidate cd;
+                     cd.freq = rsel / ft->T;
+                     cd.metric = metric;
+                     cd.r = rsel;
+                     cd.nharm = kh;
+-                    /* Each decimation scores a profile with 2 * kh bins. */
+                     cd.ducy = (ctx.is_f64 ? rd[q].width : rf[q].width) / (2.0 * kh);
+                     candlist_push(&cands, cd);
+-                } }
+-            } }
++                }
++            }
+         }
++    };
+ 
+-        CS_CUDA(cudaMemsetAsync(ctx.d_counts[s], 0,
+-                        (size_t)(ndec + 1) * sizeof(int), stm));
++    const auto score_region = [&](long long c, long long first, int s, int *counts) {
++        const cudaStream_t stm = ctx.st[s];
+         const long long i0 = cstarts[c];
+-        const int n = (int)((c + 1 < nchunks ? cstarts[c + 1] : total) - i0);
++        const int n = (int)(region_end(c + 1) - i0);
++        const int row_offset = (int)(i0 - cstarts[first]);
++        // A branch can emit at most one candidate per trial. Allocate its
++        // original region within the common Nprof-sized record bank.
++        int *region_counts = counts + (c - first) * count_stride;
++        auto *records = (CandRec<float> *)ctx.d_records[s] + row_offset;
++        auto *profiles = (const float *)ctx.d_profs[s] + (size_t)row_offset * ctx.nbins;
+ 
+         /* Which harmonics carry data for this whole chunk. */
+         int nactive = 0;
+@@ -1679,72 +1763,76 @@
+             } }
+         }
+ 
+-        /* Columns the interp pass will not touch: DC plus inactive harmonics. */
+-        /* NOTE: cuFFT's C2R destroys its input array (out-of-place included),
+-         * so the inactive/DC columns are clobbered by every exec and must be
+-         * re-zeroed each chunk; skipping this when the region is unchanged
+-         * leaks the clobbered values into the next chunk's transform. */
+-        const int nc = ctx.nh + 1 - nactive;
+-        if (!cache) {
+-            CS_CUDA(cudaMemcpyAsync(ctx.d_zerocols[s], ctx.h_zerocols[s], nc * sizeof(int),
+-                                    cudaMemcpyHostToDevice, stm));
+-        }
+-        const int zb = 256;
+-        const int rows_per_block = nc < 8 ? zb : zb / 16;
+-        const int zg = (n + rows_per_block - 1) / rows_per_block;
+-        if (ctx.is_f64)
+-            zero_cols_kernel<double2><<<zg, zb, 0, stm>>>(
+-                (double2 *)ctx.d_ftprofs[s], ctx.nh + 1, n, zero_cols, nc);
+-        else
+-            zero_cols_kernel<float2><<<zg, zb, 0, stm>>>(
+-                (float2 *)ctx.d_ftprofs[s], ctx.nh + 1, n, zero_cols, nc);
+-
+-        if (nactive > 0) {
++        if (!merged) {
++            /* Columns the interp pass will not touch: DC plus inactive harmonics. */
++            /* NOTE: cuFFT's C2R destroys its input array (out-of-place included),
++             * so the inactive/DC columns are clobbered by every exec and must be
++             * re-zeroed each chunk; skipping this when the region is unchanged
++             * leaks the clobbered values into the next chunk's transform. */
++            const int nc = ctx.nh + 1 - nactive;
+             if (!cache) {
+-                CS_CUDA(cudaMemcpyAsync(ctx.d_entries[s], ctx.h_entries[s],
+-                                        (size_t)nactive * sizeof(ActiveEntry),
++                CS_CUDA(cudaMemcpyAsync(ctx.d_zerocols[s], ctx.h_zerocols[s], nc * sizeof(int),
+                                         cudaMemcpyHostToDevice, stm));
+             }
+-            const int warps = 4;
+-            dim3 grid((ngroups + warps - 1) / warps, nactive);
++            const int zb = 256;
++            const int rows_per_block = nc < 8 ? zb : zb / 16;
++            const int zg = (n + rows_per_block - 1) / rows_per_block;
+             if (ctx.is_f64)
+-                interp_kernel<double2><<<grid, 32 * warps, 0, stm>>>(
+-                    (double2 *)ctx.d_ftprofs[s], input_amps,
+-                    ctx.namps, ctx.nh, i0, n, ctx.d_plans, entries,
+-                    g0, ngroups);
+-            else if (cache && cache->interp) {
+-                const InterpGroup *data = cache->interp + cache->interp_offsets[c];
+-                if (interp_mode == 4)
+-                    interp_tiled_kernel<4><<<dim3(ngroups, (nactive + 3) / 4), 128, 0, stm>>>(
+-                        (float2 *)ctx.d_ftprofs[s], input_amps, ctx.namps, ctx.nh, i0, n,
+-                        ctx.d_plans, entries, g0, ngroups, nactive, data);
+-                else if (interp_mode == 8)
+-                    interp_tiled_kernel<8><<<dim3(ngroups, (nactive + 7) / 8), 256, 0, stm>>>(
+-                        (float2 *)ctx.d_ftprofs[s], input_amps, ctx.namps, ctx.nh, i0, n,
+-                        ctx.d_plans, entries, g0, ngroups, nactive, data);
+-                else
+-                    interp_kernel<float2, true><<<grid, 32 * warps, 0, stm>>>(
+-                        (float2 *)ctx.d_ftprofs[s], input_amps, ctx.namps, ctx.nh, i0, n,
+-                        ctx.d_plans, entries, g0, ngroups, data);
+-            } else
+-                interp_kernel<float2><<<grid, 32 * warps, 0, stm>>>(
+-                    (float2 *)ctx.d_ftprofs[s], input_amps,
+-                    ctx.namps, ctx.nh, i0, n, ctx.d_plans, entries,
+-                    g0, ngroups);
+-        }
++                zero_cols_kernel<double2><<<zg, zb, 0, stm>>>(
++                    (double2 *)ctx.d_ftprofs[s], ctx.nh + 1, n, zero_cols, nc);
++            else
++                zero_cols_kernel<float2><<<zg, zb, 0, stm>>>(
++                    (float2 *)ctx.d_ftprofs[s], ctx.nh + 1, n, zero_cols, nc);
+ 
+-        /* base fold */
+-        const cufftHandle base_plan = plan_batch(ctx.plan_base[s], ctx.tail_base[s],
+-            n, Nprof, ctx.nbins, 1, ctx.nh + 1, fft_type, stm);
+-        if (ctx.is_f64)
+-            CS_CUFFT(cufftExecZ2D(base_plan,
+-                         (cufftDoubleComplex *)ctx.d_ftprofs[s],
+-                         (double *)ctx.d_profs[s]));
+-        else
+-            CS_CUFFT(cufftExecC2R(base_plan,
+-                         (cufftComplex *)ctx.d_ftprofs[s],
+-                         (float *)ctx.d_profs[s]));
++            if (nactive > 0) {
++                if (!cache) {
++                    CS_CUDA(cudaMemcpyAsync(ctx.d_entries[s], ctx.h_entries[s],
++                                            (size_t)nactive * sizeof(ActiveEntry),
++                                            cudaMemcpyHostToDevice, stm));
++                }
++                const int warps = 4;
++                dim3 grid((ngroups + warps - 1) / warps, nactive);
++                if (ctx.is_f64)
++                    interp_kernel<double2><<<grid, 32 * warps, 0, stm>>>(
++                        (double2 *)ctx.d_ftprofs[s], input_amps,
++                        ctx.namps, ctx.nh, i0, n, ctx.d_plans, entries,
++                        g0, ngroups);
++                else if (cache && cache->interp) {
++                    const InterpGroup *data = cache->interp + cache->interp_offsets[c];
++                    if (interp_mode == 4)
++                        interp_tiled_kernel<4><<<dim3(ngroups, (nactive + 3) / 4), 128, 0, stm>>>(
++                            (float2 *)ctx.d_ftprofs[s], input_amps, ctx.namps, ctx.nh, i0, n,
++                            ctx.d_plans, entries, g0, ngroups, nactive, data);
++                    else if (interp_mode == 8)
++                        interp_tiled_kernel<8><<<dim3(ngroups, (nactive + 7) / 8), 256, 0, stm>>>(
++                            (float2 *)ctx.d_ftprofs[s], input_amps, ctx.namps, ctx.nh, i0, n,
++                            ctx.d_plans, entries, g0, ngroups, nactive, data);
++                    else
++                        interp_kernel<float2, true><<<grid, 32 * warps, 0, stm>>>(
++                            (float2 *)ctx.d_ftprofs[s], input_amps, ctx.namps, ctx.nh, i0, n,
++                            ctx.d_plans, entries, g0, ngroups, data);
++                } else
++                    interp_kernel<float2><<<grid, 32 * warps, 0, stm>>>(
++                        (float2 *)ctx.d_ftprofs[s], input_amps,
++                        ctx.namps, ctx.nh, i0, n, ctx.d_plans, entries,
++                        g0, ngroups);
++            }
+ 
++            /* base fold */
++            const cufftHandle base_plan = plan_batch(ctx.plan_base[s], ctx.tail_base[s],
++                n, Nprof, ctx.nbins, 1, ctx.nh + 1, fft_type, stm);
++            if (ctx.is_f64)
++                CS_CUFFT(cufftExecZ2D(base_plan,
++                             (cufftDoubleComplex *)ctx.d_ftprofs[s],
++                             (double *)ctx.d_profs[s]));
++            else
++                CS_CUFFT(cufftExecC2R(base_plan,
++                             (cufftComplex *)ctx.d_ftprofs[s],
++                             (float *)ctx.d_profs[s]));
++        }
++
++        const size_t shape_offset = (size_t)c * (ndec + 1) * ctx.max_nw;
++        const double *base_shape = merged ? cache->device_shapes + shape_offset : ctx.d_shape_base[s];
+         const auto load_shape = [&](double *out, int slot, int bins, const int *widths,
+                                     int nw, int k, int hk) {
+             if (chunk_shapes) memcpy(out, chunk_shapes + slot * ctx.max_nw, nw * sizeof(double));
+@@ -1752,7 +1840,7 @@
+         };
+         double sig = ctx.sig_base_r;
+         int nf = ctx.nfd_base_r;
+-        if (ctx.base_shapeH[s] != nf) {
++        if (!merged && ctx.base_shapeH[s] != nf) {
+             load_shape(ctx.h_shapes[s], 0, ctx.nbins, ctx.h_widths_base, ctx.nw_base, 1, ctx.nh);
+             CS_CUDA(cudaMemcpyAsync(ctx.d_shape_base[s], ctx.h_shapes[s],
+                             (size_t)ctx.nw_base * sizeof(double),
+@@ -1769,6 +1857,7 @@
+         bool base_scored = false;
+         if (ctx.nfold > 0) {
+             int nfd_tot = 0, shape_dirty = 0;
++            FoldK *fold_staging = merged ? cache->host_folds[s] + (c - first) * ndec : ctx.h_fold[s];
+             { int d; for (d = 0; d < ndec; d++) {
+                 GpuDecim *dd = &ctx.decims[d];
+                 if (!dd->fold) continue;
+@@ -1776,7 +1865,7 @@
+                 if (nvalid <= 0) continue;
+                 sig = ctx.sig_decim_r[d];
+                 int nfd = ctx.nfd_decim_r[d];
+-                if (dd->shapeH[s] != nfd) {
++                if (!merged && dd->shapeH[s] != nfd) {
+                     load_shape(ctx.h_fshape[s] + dd->soff, d + 1, dd->nbins, dd->h_widths,
+                                dd->nw, dd->k, dd->Hk);
+                     dd->shapeH[s] = nfd;
+@@ -1784,21 +1873,23 @@
+                 }
+                 FoldK F;
+                 F.k = dd->k; F.nk = dd->nbins; F.nw = dd->nw; F.wmax = dd->wmax;
+-                F.woff = dd->woff; F.soff = dd->soff;
++                F.woff = dd->woff;
++                F.soff = merged ? shape_offset + (d + 1) * ctx.max_nw : dd->soff;
+                 F.nvalid = nvalid; F.slot = dd->slot;
+                 F.invsigma = sig > 0.0 ? 1.0 / sig : 0.0;
+                 F.cut = metric_cut(dd->k, i0, nvalid);
+-                ctx.h_fold[s][nfd_tot++] = F;
++                fold_staging[nfd_tot++] = F;
+             } }
+             if (nfd_tot > 0 || (isfinite(output_r) && share_base_prefix)) {
+                 if (nfd_tot > 0)
+-                    CS_CUDA(cudaMemcpyAsync(ctx.d_fold[s], ctx.h_fold[s],
++                    CS_CUDA(cudaMemcpyAsync(ctx.d_fold[s], fold_staging,
+                                 (size_t)nfd_tot * sizeof(FoldK),
+                                 cudaMemcpyHostToDevice, stm));
+                 if (shape_dirty)
+                     CS_CUDA(cudaMemcpyAsync(ctx.d_fshape[s], ctx.h_fshape[s],
+                                     (size_t)ctx.fshape_n * sizeof(double),
+                                     cudaMemcpyHostToDevice, stm));
++                const double *fold_shapes = merged ? cache->device_shapes : ctx.d_fshape[s];
+                 const int grid_f = (n + 31) / 32;
+                 const bool rolling = share_base_prefix && ctx.rolling_width;
+                 auto kernel = rolling ? fold_metric_kernel<float, true, true> :
+@@ -1813,15 +1904,15 @@
+                     if (preload_score) branched = branch_mode == 2 ? fold_metric_branch_kernel<2, true> :
+                         branch_mode == 4 ? fold_metric_branch_kernel<4, true> : fold_metric_branch_kernel<8, true>;
+                     branched<<<grid_f, branch_mode * 32, preload_score ? (size_t)(ctx.nbins+1)*33*sizeof(float) : shared, stm>>>(
+-                        (const float *)ctx.d_profs[s], n, ctx.d_fold[s], nfd_tot,
+-                        ctx.d_foldw, ctx.d_fshape[s], base_inv_f32, ctx.d_shape_base[s],
+-                        ctx.d_counts[s], (CandRec<float> *)ctx.d_records[s], ctx.Nprof, base_cut);
++                        profiles, n, ctx.d_fold[s], nfd_tot,
++                        ctx.d_foldw, fold_shapes, base_inv_f32, base_shape,
++                        region_counts, records, ctx.Nprof, base_cut);
+                 } else kernel<<<grid_f, 32, shared, stm>>>(
+-                    (const float *)ctx.d_profs[s], ctx.nbins, n,
+-                    ctx.d_fold[s], nfd_tot, ctx.d_foldw, ctx.d_fshape[s],
++                    profiles, ctx.nbins, n,
++                    ctx.d_fold[s], nfd_tot, ctx.d_foldw, fold_shapes,
+                     ctx.d_widths_base, share_base_prefix ? ctx.nw_base : 0, ctx.wmax_base,
+-                    base_inv_f32, ctx.d_shape_base[s],
+-                    ctx.d_counts[s], (CandRec<float> *)ctx.d_records[s],
++                    base_inv_f32, base_shape,
++                    region_counts, records,
+                     ctx.Nprof, base_cut);
+                 base_scored = share_base_prefix;
+             }
+@@ -1830,11 +1921,11 @@
+             const double invsigma = sig_base > 0.0 ? 1.0 / sig_base : 0.0;
+             launch_metric<double>(&ctx, s, 0, ctx.nbins, n, ctx.d_widths_base,
+                                   ctx.nw_base, ctx.wmax_base, invsigma,
+-                                  ctx.d_shape_base[s], base_cut);
++                                  base_shape, base_cut, row_offset, region_counts);
+         } else if (!base_scored) {
+             launch_metric<float>(&ctx, s, 0, ctx.nbins, n, ctx.d_widths_base,
+                                  ctx.nw_base, ctx.wmax_base, base_inv_f32,
+-                                 ctx.d_shape_base[s], base_cut);
++                                 base_shape, base_cut, row_offset, region_counts);
+         }
+ 
+         /* decimated folds */
+@@ -1847,7 +1938,7 @@
+             double *shape = ctx.h_shapes[s] + (size_t)(d + 1) * ctx.max_nw;
+             sig = ctx.sig_decim_r[d];
+             int nfd = ctx.nfd_decim_r[d];
+-            if (dd->shapeH[s] != nfd) {
++            if (!merged && dd->shapeH[s] != nfd) {
+                 load_shape(shape, d + 1, dd->nbins, dd->h_widths, dd->nw, dd->k, dd->Hk);
+                 CS_CUDA(cudaMemcpyAsync(dd->d_shape[s], shape,
+                                 (size_t)dd->nw * sizeof(double),
+@@ -1855,83 +1946,87 @@
+                 dd->shapeH[s] = nfd;
+             }
+ 
+-            const cufftHandle decim_plan = plan_batch(dd->plan[s], dd->tail_plan[s],
+-                nvalid, Nprof, dd->nbins, dd->k, ctx.nh + 1, fft_type, stm);
+-            if (ctx.is_f64)
+-                CS_CUFFT(cufftExecZ2D(decim_plan,
+-                             (cufftDoubleComplex *)ctx.d_ftprofs[s],
+-                             (double *)dd->d_dprofs[s]));
+-            else
+-                CS_CUFFT(cufftExecC2R(decim_plan,
+-                             (cufftComplex *)ctx.d_ftprofs[s],
+-                             (float *)dd->d_dprofs[s]));
++            if (!merged) {
++                const cufftHandle decim_plan = plan_batch(dd->plan[s], dd->tail_plan[s],
++                    nvalid, Nprof, dd->nbins, dd->k, ctx.nh + 1, fft_type, stm);
++                if (ctx.is_f64)
++                    CS_CUFFT(cufftExecZ2D(decim_plan,
++                                 (cufftDoubleComplex *)ctx.d_ftprofs[s],
++                                 (double *)dd->d_dprofs[s]));
++                else
++                    CS_CUFFT(cufftExecC2R(decim_plan,
++                                 (cufftComplex *)ctx.d_ftprofs[s],
++                                 (float *)dd->d_dprofs[s]));
++            }
+ 
++            const double *decim_shape = merged ? cache->device_shapes + shape_offset + (d + 1) * ctx.max_nw
++                                              : dd->d_shape[s];
+             const MetricCut cut = metric_cut(dd->k, i0, nvalid);
+             if (ctx.is_f64) {
+                 double sigp = sig, invsigma = sigp > 0.0 ? 1.0 / sigp : 0.0;
+                 launch_metric<double>(&ctx, s, d + 1, dd->nbins, nvalid,
+                                       dd->d_widths, dd->nw, dd->wmax,
+-                                      invsigma, dd->d_shape[s], cut);
++                                      invsigma, decim_shape, cut, row_offset, region_counts);
+             } else {
+                 float sigp = (float)sig, invsigma = sigp > 0.0f ? 1.0f / sigp : 0.0f;
+                 launch_metric<float>(&ctx, s, d + 1, dd->nbins, nvalid,
+                                      dd->d_widths, dd->nw, dd->wmax,
+-                                     invsigma, dd->d_shape[s], cut);
++                                     invsigma, decim_shape, cut, row_offset, region_counts);
+             }
+         } }
+ 
+-        /* Async count readback; the event marks the slot reusable. */
+-        CS_CUDA(cudaMemcpyAsync(ctx.h_counts[s], ctx.d_counts[s],
+-                        (size_t)(ndec + 1) * sizeof(int),
+-                        cudaMemcpyDeviceToHost, stm));
++    };
++
++    for (long long batch = 0; batch < launches; ++batch) {
++        if (batch >= CS_GPU_NST) harvest(batch - CS_GPU_NST);
++        const int s = batch % CS_GPU_NST;
++        const cudaStream_t stm = ctx.st[s];
++        const BatchRange *range = merged ? &cache->batches[batch] : nullptr;
++        const long long first = range ? range->first : batch;
++        const long long last = range ? range->last : first + 1;
++        const size_t count_bytes = (size_t)(last - first) * count_stride * sizeof(int);
++        int *counts = merged ? cache->device_counts[s] : ctx.d_counts[s];
++        CS_CUDA(cudaMemsetAsync(counts, 0, count_bytes, stm));
++
++        if (range) {
++            // All logical regions keep their own interpolation jobs. The
++            // transforms can share a batch because each row is independent.
++            auto *spectra = (cufftComplex *)ctx.d_ftprofs[s];
++            CS_CUDA(cudaMemsetAsync(spectra, 0, (size_t)range->rows * (ctx.nh + 1) * sizeof(*spectra), stm));
++            if (range->tile_count != 0)
++                interp_tiled_kernel<8, true><<<range->tile_count, 256, 0, stm>>>(
++                    spectra, input_amps, ctx.namps, ctx.nh, 0, 0, ctx.d_plans, nullptr,
++                    0, 0, 0, nullptr, cache->tiles + range->tile_start);
++            const cufftHandle base = plan_batch(ctx.plan_base[s], ctx.tail_base[s],
++                range->rows, Nprof, ctx.nbins, 1, ctx.nh + 1, fft_type, stm);
++            CS_CUFFT(cufftExecC2R(base, spectra, (float *)ctx.d_profs[s]));
++            for (int d = 0; d < ndec; ++d) {
++                GpuDecim &dd = ctx.decims[d];
++                if (dd.fold) continue;
++                int rows = 0;
++                for (long long c = first; c < last; ++c) {
++                    const int n = (int)(region_end(c + 1) - cstarts[c]);
++                    const int valid = branch_trials(dd.k, cstarts[c], n);
++                    if (valid > 0) rows = (int)(cstarts[c] - cstarts[first]) + valid;
++                }
++                if (rows <= 0) continue;
++                const cufftHandle plan = plan_batch(dd.plan[s], dd.tail_plan[s],
++                    rows, Nprof, dd.nbins, dd.k, ctx.nh + 1, fft_type, stm);
++                CS_CUFFT(cufftExecC2R(plan, spectra, (float *)dd.d_dprofs[s]));
++            }
++        }
++
++        for (long long c = first; c < last; ++c)
++            score_region(c, first, s, counts);
++
++        int *host_counts = merged ? cache->host_counts[s] : ctx.h_counts[s];
++        CS_CUDA(cudaMemcpyAsync(host_counts, counts, count_bytes, cudaMemcpyDeviceToHost, stm));
+         CS_CUDA(cudaGetLastError());
+         CS_CUDA(cudaEventRecord(ctx.ev[s], stm));
+     }
+ 
+-    /* Drain and harvest the last CS_GPU_NST chunks. */
+-    for (long long c = (nchunks > CS_GPU_NST ? nchunks - CS_GPU_NST : 0);
+-         c < nchunks; c++) {
+-        const int s = (int)(c % CS_GPU_NST);
+-        CS_CUDA(cudaEventSynchronize(ctx.ev[s]));
+-        int cnts[64];
+-        { int sl; for (sl = 0; sl <= ndec && sl < 64; sl++) {
+-            cnts[sl] = ctx.h_counts[s][sl];
+-            if (cnts[sl] > Nprof) cnts[sl] = Nprof;
+-        } }
+-        { int sl; for (sl = 0; sl <= ndec && sl < 64; sl++) {
+-            int cnt = cnts[sl];
+-            if (cnt <= 0) continue;
+-            char *base = (char *)ctx.h_records[s] +
+-                         (size_t)sl * Nprof * ctx.rec_size;
+-            CandRec<float> *rf = (CandRec<float> *)base;
+-            CandRec<double> *rd = (CandRec<double> *)base;
+-            if (ctx.is_f64) qsort(rd, (size_t)cnt, ctx.rec_size, rec_cmp_d);
+-            else qsort(rf, (size_t)cnt, ctx.rec_size, rec_cmp_f);
+-            int kh = ctx.nh;
+-            double kmul = 1.0;
+-            if (sl != 0) {
+-                kh = ctx.decims[sl - 1].Hk;
+-                kmul = (double)ctx.decims[sl - 1].k;
+-            }
+-            { int q; for (q = 0; q < cnt; q++) {
+-                int j = ctx.is_f64 ? rd[q].j : rf[q].j;
+-                double metric = ctx.is_f64 ? rd[q].m : (double)rf[q].m;
+-                if (!(metric > threshold)) continue;
+-                double rfreq = trial_r(cstarts[c], j);
+-                double rsel = kmul != 1.0 ? kmul * rfreq : rfreq;
+-                if (sl != 0) {
+-                    if (!(rsel < nyq)) continue;
+-                }
+-                Candidate cd;
+-                cd.freq = rsel / ft->T;
+-                cd.metric = metric;
+-                cd.r = rsel;
+-                cd.nharm = kh;
+-                cd.ducy = (ctx.is_f64 ? rd[q].width : rf[q].width) / (2.0 * kh);
+-                candlist_push(&cands, cd);
+-            } }
+-        } }
+-    }
++    for (long long batch = std::max(0LL, launches - CS_GPU_NST); batch < launches; ++batch)
++        harvest(batch);
+     return cands;
+     } catch (const GpuFailure &) {
+         for (int slot = 0; slot < CS_GPU_NST; ++slot)

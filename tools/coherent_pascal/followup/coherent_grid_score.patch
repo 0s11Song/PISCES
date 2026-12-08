@@ -1,0 +1,313 @@
+--- a/src/cuda.cu
++++ b/src/cuda.cu
+@@ -113,14 +113,20 @@
+     long long qint0;
+ };
+ 
+-template <typename OUT>
++/* Group-specific table addresses depend only on the trial grid, not DM. */
++struct InterpGroup {
++    long long b0;
++    int g, o, nj;
++};
++
++template <typename OUT, bool Cached = false>
+ __global__ void interp_kernel(OUT *__restrict__ ftprofs,
+                               const float2 *__restrict__ amps,
+                               long long namps, int nh,
+                               long long t0, int n,
+                               const GpuPlan *__restrict__ plans,
+                               const ActiveEntry *__restrict__ entries,
+-                              long long g0, int ngroups)
++                              long long g0, int ngroups, const InterpGroup *cached = nullptr)
+ {
+     const int warp = threadIdx.x >> 5;
+     const int lane = threadIdx.x & 31;
+@@ -131,21 +137,29 @@
+     const int h = E.h;
+     const GpuPlan P = plans[h - 1];
+ 
+-    const unsigned long long U =
+-        (unsigned long long)E.res0 +
+-        (unsigned long long)gi * (unsigned long long)(CS_DIRECT_GROUP_V * P.s);
+-    const int res = (int)(U % (unsigned long long)P.q);
+-    const long long qint = E.qint0 +
+-        (long long)gi * CS_DIRECT_GROUP_V * P.base_adv +
+-        (long long)(U / (unsigned long long)P.q);
+-    const int p = P.row[res] - 1;
+-    const long long base = (long long)P.rfloor0 + qint + (P.carry[p] ? 1 : 0);
+-    /* Amplitude window start (0-based): floor(r) + 1 - m/2.  The CPU's plane
+-     * buffer is 1-based internally, hence the 1 rather than 2 here. */
+-    const long long b0 = base + 1 - P.m / 2;
+-    const int g = P.grow[res] - 1;
+-    const long long o = P.goff[g];
+-    const int nj = P.gnj[g];
++    long long b0, o;
++    int g, nj;
++    if constexpr (Cached) {
++        const InterpGroup group = cached[(long long)aih * ngroups + gi];
++        b0 = group.b0; g = group.g; o = group.o; nj = group.nj;
++    } else {
++        const unsigned long long U =
++            (unsigned long long)E.res0 +
++            (unsigned long long)gi * (unsigned long long)(CS_DIRECT_GROUP_V * P.s);
++        const int res = (int)(U % (unsigned long long)P.q);
++        const long long qint = E.qint0 +
++            (long long)gi * CS_DIRECT_GROUP_V * P.base_adv +
++            (long long)(U / (unsigned long long)P.q);
++        const int p = P.row[res] - 1;
++        const long long base = (long long)P.rfloor0 + qint + (P.carry[p] ? 1 : 0);
++        /* Amplitude window start (0-based): floor(r) + 1 - m/2.  The CPU's plane
++         * buffer is 1-based internally, hence the 1 rather than 2 here. */
++        b0 = base + 1 - P.m / 2;
++        g = P.grow[res] - 1;
++        o = P.goff[g];
++        nj = P.gnj[g];
++
++    }
+ 
+     float ar = 0.0f, aim = 0.0f;
+     { int j; for (j = 0; j < nj; j++) {
+@@ -167,6 +181,44 @@
+     const long long local = (g0 + gi) * CS_DIRECT_GROUP_V + lane - t0;
+     if (local >= 0 && local < n)
+         store_cplx(&ftprofs[local * (long long)(nh + 1) + h], xr, xi);
++}
++
++/* One block interpolates a tile of harmonics for the same 32 trials.
++ * Transpose the small tile in shared memory so global stores are contiguous. */
++template <int H>
++__global__ void interp_tiled_kernel(float2 *__restrict__ ftprofs,
++    const float2 *__restrict__ amps, long long namps, int nh, long long t0, int n,
++    const GpuPlan *__restrict__ plans, const ActiveEntry *__restrict__ entries,
++    long long g0, int ngroups, int nactive, const InterpGroup *__restrict__ cached)
++{
++    __shared__ float2 stage[H][33];
++    __shared__ int harmonics[H];
++    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int aih = blockIdx.y * H + w, group = blockIdx.x;
++    if (aih < nactive) {
++        const int h = entries[aih].h;
++        if (lane == 0) harmonics[w] = h;
++        const GpuPlan P = plans[h - 1];
++        const InterpGroup M = cached[(long long)aih * ngroups + group];
++        float ar = 0.0f, ai = 0.0f;
++        for (int j = 0; j < M.nj; ++j) {
++            const long long idx = M.b0 + j;
++            float2 a = make_float2(0, 0);
++            if (idx >= 0 && idx < namps) a = amps[idx];
++            const float weight = P.gW[(long long)M.o + (long long)j * CS_DIRECT_GROUP_V + lane];
++            ar = __fmaf_rn(weight, a.x, ar);
++            ai = __fmaf_rn(weight, a.y, ai);
++        }
++        const float gr = P.gA_re[(long long)M.g * CS_DIRECT_GROUP_V + lane];
++        const float gi = P.gA_im[(long long)M.g * CS_DIRECT_GROUP_V + lane];
++        stage[w][lane] = make_float2(__fsub_rn(__fmul_rn(gr, ar), __fmul_rn(gi, ai)),
++                                    __fadd_rn(__fmul_rn(gr, ai), __fmul_rn(gi, ar)));
++    }
++    __syncthreads();
++    const int slot = threadIdx.x % H, trial = threadIdx.x / H;
++    const long long local = (g0 + group) * CS_DIRECT_GROUP_V + trial - t0;
++    if (blockIdx.y * H + slot < nactive && local >= 0 && local < n)
++        ftprofs[local * (long long)(nh + 1) + harmonics[slot]] = stage[slot][trial];
+ }
+ 
+ /* ------------------------------------------------------------------ */
+@@ -523,6 +575,45 @@
+             }
+         }
+         score_folded_profile<0, Rolling>(fold, ps, pf, b, (int)j, widths, shapes, counters, records, rstride);
++    }
++}
++
++/* The serial prefix is shared; independent harmonic branches can score it
++ * concurrently without changing the arithmetic or the tie-breaking order. */
++template <int Warps>
++__global__ void fold_metric_branch_kernel(const float *__restrict__ profs, int n,
++    const FoldK *__restrict__ dk, int ndk, const int *__restrict__ widths,
++    const double *__restrict__ shapes, float base_invsigma,
++    const double *__restrict__ base_shape, int *__restrict__ counters,
++    CandRec<float> *__restrict__ records, int rstride, MetricCut base_cut)
++{
++    extern __shared__ float ps[];
++    const int b = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    const int j = blockIdx.x * 32 + b;
++    if (warp == 0 && j < n) {
++        int best_w = 0;
++        const float best = rolling_profile_score<true, true>(
++            profs + (long long)j * H120_BINS, ps, b, H120_BINS,
++            base_invsigma, base_shape, best_w);
++        emit_metric(j, best_w, best, counters, records, rstride, base_cut);
++    }
++    __syncthreads();
++    if (j >= n) return;
++    for (int t = warp; t < ndk; t += Warps) {
++        const FoldK f = dk[t];
++        if (j >= f.nvalid) continue;
++        switch (f.k) {
++        case 2: score_folded_profile<2, true, float>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
++        case 3: score_folded_profile<3, true, float>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
++        case 4: score_folded_profile<4, true, float>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
++        case 5: score_folded_profile<5, true, float>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
++        case 6: score_folded_profile<6, true, float>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
++        case 8: score_folded_profile<8, true, float>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
++        case 10: score_folded_profile<10, true, float>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
++        case 12: score_folded_profile<12, true, float>(f, ps, nullptr, b, j, widths, shapes, counters, records, rstride); continue;
++        }
++        score_folded_profile<0, true, float>(f, ps, nullptr, b, j, widths, shapes,
++            counters, records, rstride);
+     }
+ }
+ 
+@@ -719,10 +810,13 @@
+     std::vector<double> shapes;
+     ActiveEntry *entries = nullptr;
+     int *zero_cols = nullptr;
++    InterpGroup *interp = nullptr;
++    std::vector<size_t> interp_offsets;
+ 
+     ~CraftsChunkCache() {
+         if (entries) cudaFree(entries);
+         if (zero_cols) cudaFree(zero_cols);
++        if (interp) cudaFree(interp);
+     }
+ };
+ 
+@@ -731,6 +825,7 @@
+     GpuCtx ctx;
+     const SearchParams *p;
+     int device;
++    int interp_mode, branch_warps;
+     int Nprof;
+     int ndec;
+     long long total, nchunks;
+@@ -1028,6 +1123,53 @@
+                            cudaMemcpyHostToDevice));
+         CS_CUDA(cudaMemcpy(cache->zero_cols, zero_cols.data(), zero_cols.size() * sizeof(int),
+                            cudaMemcpyHostToDevice));
++        /* The immutable plan already owns every weight/rotation coefficient.
++         * Cache only the remaining group-specific address calculations. */
++        if (session.interp_mode != 0) {
++            cache->interp_offsets.resize(chunks + 1);
++            for (size_t c = 0; c < chunks; ++c) {
++                const long long first = session.cstarts[c];
++                const long long end = c + 1 < chunks ? session.cstarts[c + 1] : session.total;
++                const size_t groups = (end - 1) / CS_DIRECT_GROUP_V - first / CS_DIRECT_GROUP_V + 1;
++                cache->interp_offsets[c + 1] = cache->interp_offsets[c] + groups * cache->active[c];
++            }
++            const size_t count = cache->interp_offsets.back();
++            if (count && count <= 32 * 1024 * 1024 / sizeof(InterpGroup)) {
++                std::vector<InterpGroup> metadata(count);
++                for (size_t c = 0; c < chunks; ++c) {
++                    const long long first = session.cstarts[c];
++                    const long long end = c + 1 < chunks ? session.cstarts[c + 1] : session.total;
++                    const size_t groups = (end - 1) / CS_DIRECT_GROUP_V - first / CS_DIRECT_GROUP_V + 1;
++                    for (int a = 0; a < cache->active[c]; ++a) {
++                        const ActiveEntry E = entries[c * ctx.nh + a];
++                        const DirectPlan &P = session.host_plans.plans[E.h - 1];
++                        for (size_t gi = 0; gi < groups; ++gi) {
++                            const unsigned long long U = (unsigned long long)E.res0 +
++                                gi * (unsigned long long)(CS_DIRECT_GROUP_V * P.s);
++                            const int res = U % (unsigned long long)P.q;
++                            const long long qint = E.qint0 +
++                                (long long)gi * CS_DIRECT_GROUP_V * P.base_adv +
++                                (long long)(U / (unsigned long long)P.q);
++                            const int p = P.row[res] - 1, g = P.grow[res] - 1;
++                            const long long b0 = (long long)P.rfloor0 + qint +
++                                (P.carry[p] ? 1 : 0) + 1 - P.m / 2;
++                            metadata[cache->interp_offsets[c] + a * groups + gi] =
++                                {b0, g, P.goff[g], P.gnj[g]};
++                        }
++                    }
++                }
++                cudaError_t alloc = cudaMalloc((void **)&cache->interp, count * sizeof(InterpGroup));
++                if (alloc == cudaErrorMemoryAllocation) {
++                    cudaGetLastError();
++                } else {
++                    CS_CUDA(alloc);
++                    CS_CUDA(cudaMemcpy(cache->interp, metadata.data(), count * sizeof(InterpGroup),
++                                       cudaMemcpyHostToDevice));
++                    fprintf(stderr, "[coherent] interpolation address cache: %zu bytes, mode=%d\n",
++                            count * sizeof(InterpGroup), session.interp_mode);
++                }
++            }
++        }
+         return cache.release();
+     } catch (const std::bad_alloc &) {
+         return nullptr;
+@@ -1275,6 +1417,17 @@
+         size_t shmem = (size_t)(max_nb + max_wm + 1) * 32 * tsz;
+         cudaDeviceProp prop;
+         CS_CUDA(cudaGetDeviceProperties(&prop, device));
++        // Measured on the SM60, SM61 and SM75 CRAFTS workers. These modes
++        // are used only with the immutable H=120 chunk cache.
++        const int arch = prop.major * 10 + prop.minor;
++        if (arch == 60 || arch == 61 || arch == 75) {
++            S->interp_mode = 8;
++            S->branch_warps = arch == 60 ? 4 : 8;
++        }
++        const char *interp = getenv("COH_INTERP_MODE");
++        const char *branches = getenv("COH_BRANCH_WARPS");
++        if (interp) S->interp_mode = atoi(interp);
++        if (branches) S->branch_warps = atoi(branches);
+         if ((long long)shmem > (long long)prop.sharedMemPerBlockOptin) {
+             fprintf(stderr, "Error: metric kernel needs %zu bytes of shared memory "
+                             "but device %d allows %zu\n", shmem, device,
+@@ -1290,6 +1443,8 @@
+     }
+ 
+     S->crafts_cache = build_crafts_chunk_cache(*S, ft);
++    if (S->crafts_cache && ctx.rolling_width && S->branch_warps)
++        fprintf(stderr, "[coherent] independent fold branches: %d warps\n", S->branch_warps);
+     return S;
+     } catch (const GpuFailure &) {
+         cs_gpu_session_free(S);
+@@ -1329,6 +1484,8 @@
+     // Each decimation reports the spin frequency k * f_base. Its valid
+     // trials form a prefix, so exclude out-of-band work before fold/FFT.
+     const CraftsChunkCache *cache = S->crafts_cache;
++    const int interp_mode = S->interp_mode;
++    const int branch_mode = cache ? S->branch_warps : 0;
+     // chunk_starts() takes the union of harmonic-change trials and regular
+     // block boundaries. For a multiple of 4096, every current chunk begins
+     // on a reference boundary. Only interior multiples of 4096 can be missing.
+@@ -1537,7 +1694,21 @@
+                     (double2 *)ctx.d_ftprofs[s], input_amps,
+                     ctx.namps, ctx.nh, i0, n, ctx.d_plans, entries,
+                     g0, ngroups);
+-            else
++            else if (cache && cache->interp) {
++                const InterpGroup *data = cache->interp + cache->interp_offsets[c];
++                if (interp_mode == 4)
++                    interp_tiled_kernel<4><<<dim3(ngroups, (nactive + 3) / 4), 128, 0, stm>>>(
++                        (float2 *)ctx.d_ftprofs[s], input_amps, ctx.namps, ctx.nh, i0, n,
++                        ctx.d_plans, entries, g0, ngroups, nactive, data);
++                else if (interp_mode == 8)
++                    interp_tiled_kernel<8><<<dim3(ngroups, (nactive + 7) / 8), 256, 0, stm>>>(
++                        (float2 *)ctx.d_ftprofs[s], input_amps, ctx.namps, ctx.nh, i0, n,
++                        ctx.d_plans, entries, g0, ngroups, nactive, data);
++                else
++                    interp_kernel<float2, true><<<grid, 32 * warps, 0, stm>>>(
++                        (float2 *)ctx.d_ftprofs[s], input_amps, ctx.namps, ctx.nh, i0, n,
++                        ctx.d_plans, entries, g0, ngroups, data);
++            } else
+                 interp_kernel<float2><<<grid, 32 * warps, 0, stm>>>(
+                     (float2 *)ctx.d_ftprofs[s], input_amps,
+                     ctx.namps, ctx.nh, i0, n, ctx.d_plans, entries,
+@@ -1617,7 +1788,15 @@
+                     fold_metric_kernel<float, false>;
+                 const size_t shared = rolling ? (size_t)(ctx.nbins + 1) * 32 * sizeof(float)
+                                               : ctx.fold_shared;
+-                kernel<<<grid_f, 32, shared, stm>>>(
++                if (rolling && (branch_mode == 2 || branch_mode == 4 || branch_mode == 8)) {
++                    auto branched = branch_mode == 2 ? fold_metric_branch_kernel<2> :
++                                    branch_mode == 4 ? fold_metric_branch_kernel<4> :
++                                                       fold_metric_branch_kernel<8>;
++                    branched<<<grid_f, branch_mode * 32, shared, stm>>>(
++                        (const float *)ctx.d_profs[s], n, ctx.d_fold[s], nfd_tot,
++                        ctx.d_foldw, ctx.d_fshape[s], base_inv_f32, ctx.d_shape_base[s],
++                        ctx.d_counts[s], (CandRec<float> *)ctx.d_records[s], ctx.Nprof, base_cut);
++                } else kernel<<<grid_f, 32, shared, stm>>>(
+                     (const float *)ctx.d_profs[s], ctx.nbins, n,
+                     ctx.d_fold[s], nfd_tot, ctx.d_foldw, ctx.d_fshape[s],
+                     ctx.d_widths_base, share_base_prefix ? ctx.nw_base : 0, ctx.wmax_base,

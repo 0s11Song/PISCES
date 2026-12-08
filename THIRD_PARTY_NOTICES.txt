@@ -1,0 +1,48 @@
+Source provenance — PISCES source release snapshot, 2026-12-08
+
+CoherentSearch_C
+  Original project: https://github.com/zdj649150499/CoherentSearch_C
+  Base local Git revision: 39205d48340afbd9385bfec04537681289ecb387
+  This snapshot includes working-tree modifications and the materialized
+  coherent_grid_score, coherent_score_preload and coherent_merge_chunks
+  CUDA patches, as used by the PISCES build.
+  The upstream checkout did not contain a top-level license file.
+  Confirm permission and appropriate license from its copyright holders
+  before public redistribution.
+  Its vendored PRESTO source retains the PRESTO notice and GPL license.
+
+GAFFA / Warp-FFA
+  Original project: https://github.com/lintian233/gaffa
+  Base local Git revision: 9d9d6f3be7a9f45ae63dead3e2e98188f2849124
+  The current modified C++, CUDA and Python Warp-FFA code is included.
+  See vendor/warp_gffa/LICENSE.
+
+PrestoZL (external build dependency)
+  Base local Git revision: 70aac97c5822596625ef389656a297af1e8f8bb8
+  Use the compatible source checkout with its working-tree changes and
+  GPL notices; the Git revision alone does not reproduce the local changes.
+  Not redistributed in this snapshot.
+
+TEMPO (external build dependency)
+  Upstream: https://git.code.sf.net/p/tempo/tempo
+  Local revision: aaf34c44ca1187bd92309a5b806bc865f07e731c
+
+Multi (external dependency)
+  Supply the compatible inference sources, configurations and trained
+  model weights separately. The PISCES build applies multi_fixed_batch.patch
+  to a staged copy. Confirm the source/model redistribution terms.
+
+Optional archive layer
+  PSRCHIVE: https://git.code.sf.net/p/psrchive/code
+    1f0451eb0fadcb88d5fe57cb87007a0d06ce06ff
+    epsic: a29a17363046a06018de322d81f9f83a7bdbe3e7
+  DSPSR: https://git.code.sf.net/p/dspsr/code
+    b04e558ce43a68c38415264939d70a28d2ff6dfa
+    gtest: b4aaf97d8f7eaffab79aa15e10a91b331b941fe2
+
+AstroFlow ONNX runtime model
+  pipeline/models/yolo11n_0816_v1.onnx (see accompanying JSON, including
+  original model/export metadata, SHA-256 and embedded AGPL-3.0 notice).
+  Confirm the weights' redistribution terms before publication.
+
+NVIDIA MathDx/CUTLASS are optional external build inputs; not redistributed.

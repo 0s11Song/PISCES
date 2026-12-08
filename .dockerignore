@@ -1,0 +1,12 @@
+.git
+.scratch
+.deps
+dependencies
+**/__pycache__
+**/*.pyc
+build
+lib
+docs
+reports
+tests
+releases

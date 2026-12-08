@@ -1,0 +1,13 @@
+# Trial CRAFTS birdies: center_Hz full_width_Hz, topocentric DAT frame.
+# Explicit opt-in with --zaplist; these bands also remove astronomical signals.
+# Width 0.10 Hz is a starting value; PRESTO enforces at least one Fourier bin.
+# Only these nine bands are zapped. No automatic harmonic expansion.
+1.000000000 0.10
+3.333333333 0.10
+5.000000000 0.10
+10.000000000 0.10
+20.000000000 0.10
+50.000000000 0.10
+333.333333333 0.10
+500.000000000 0.10
+1000.000000000 0.10

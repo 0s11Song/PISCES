@@ -1,0 +1,57 @@
+--- a/Base/Formats/PSRFITS/unload_Integration.C
++++ b/Base/Formats/PSRFITS/unload_Integration.C
+@@ -9,6 +9,7 @@
+ #include "Pulsar/FITSArchive.h"
+ #include "Pulsar/Integration.h"
+ #include "Pulsar/Profile.h"
++#include "Pulsar/SimplePredictor.h"
+ 
+ #include "Pulsar/ProfileColumn.h"
+ #include "Pulsar/MoreProfiles.h"
+@@ -75,8 +76,10 @@
+   const CalInfoExtension* calinfo = get<CalInfoExtension>();
+   bool calfreq_set = calinfo && calinfo->cal_frequency > 0.0;
+ 
+-  // Write folding period if predictor model does not exist
+-  if (!has_model() && !calfreq_set)
++  // SimplePredictor is not serialized by unload_Predictor. Preserve the
++  // folding period for each integration so the archive can be reloaded.
++  if ((!has_model() || dynamic_cast<const SimplePredictor*>(get_model()))
++      && !calfreq_set)
+   {
+     if (verbose > 2)
+       cerr << "FITSArchive::unload_integration"
+--- a/Util/resources/SimplePredictor.C
++++ b/Util/resources/SimplePredictor.C
+@@ -239,6 +239,16 @@
+       coefs[1] = -0.5 * coefs[0] * acc / Pulsar::speed_of_light;
+     }
+ 
++  else if (key == "F2:")
++    {
++      if (coefs.empty())
++        throw Error (InvalidState, "Pulsar::SimplePredictor::parse",
++                     "PERIOD not specified before F2");
++      if (coefs.size() < 3)
++        coefs.resize(3);
++      coefs[2] = fromstring<long double>(val) / 6.0L;
++    }
++
+   else if (key == "EPOCH:")
+     {
+       reference_epoch = MJD(val);
+@@ -304,10 +314,13 @@
+ 
+   if (coefs.size() > 1)
+   {
+-    long double acc = 2.0 * coefs[1] * Pulsar::speed_of_light / coefs[0];
++    long double acc = -2.0 * coefs[1] * Pulsar::speed_of_light / coefs[0];
+     fprintf (fptr, "ACC: %s\n", tostring(acc).c_str());
+   }
+ 
++  if (coefs.size() > 2)
++    fprintf (fptr, "F2: %s\n", tostring(6.0L * coefs[2]).c_str());
++
+   if (reference_epoch != MJD::zero){
+ 	  fprintf (fptr, "EPOCH: %s\n", tostring(reference_epoch).c_str());
+   }

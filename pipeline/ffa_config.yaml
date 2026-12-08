@@ -1,0 +1,27 @@
+# FFA search policy shared by all FFA-capable pipelines.
+# null: use the entry point's original range / segmentation defaults.
+# Standard: 0.1–10 s; standalone: 0.5–20 s; hybrid: split–20 s;
+# CRAFTS: 0.001–6.44 s (automatic octaves).
+period_min: null             # seconds
+period_max: null             # seconds
+snr_threshold: null          # null: use each segment's S/N
+a_min: 0.0                   # m/s^2
+a_max: 0.0                   # m/s^2
+da: 1.0                      # m/s^2, includes both bounds
+bins_min: null               # null: use each segment's profile bins
+bins_max: null
+batch_size: 8                # DM trials per GPU batch
+max_cands: 500               # sifted FFA candidates; 0 = unlimited
+auto_segments: null          # null: true for CRAFTS, false elsewhere
+
+# Fixed period bands (used when auto_segments is false).
+# The outer bands extend to the requested period limits if necessary.
+# name, period_min (s), period_max (s), bins_min, bins_max, duty_cycle_max, S/N
+segments:
+  - [ultra-msp, 0.0015, 0.0025, 5, 7, 0.15, 7.0]
+  - [fast-msp,  0.0025, 0.005,  8, 12, 0.15, 7.0]
+  - [msp,       0.005,  0.01,  10, 18, 0.15, 7.0]
+  - [short,     0.01,   0.1,   20, 36, 0.12, 7.0]
+  - [subsecond, 0.1,    0.5,  200, 220, 0.10, 7.0]
+  - [medium,    0.5,    2.0,  480, 520, 0.10, 6.5]
+  - [long,      2.0,   15.0,  960, 1040, 0.08, 6.5]

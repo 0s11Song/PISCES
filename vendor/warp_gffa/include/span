@@ -1,0 +1,83 @@
+#pragma once
+
+#if __cplusplus >= 202002L && defined(__has_include)
+#  if __has_include_next(<span>)
+#    include_next <span>
+#    define GAFFA_HAS_STD_SPAN 1
+#  endif
+#endif
+
+#ifndef GAFFA_HAS_STD_SPAN
+#include <cstddef>
+#include <type_traits>
+
+namespace std {
+inline constexpr size_t dynamic_extent = static_cast<size_t>(-1);
+
+template <typename T, size_t Extent = dynamic_extent>
+class span {
+public:
+    using element_type = T;
+    using value_type = std::remove_cv_t<T>;
+    using size_type = std::size_t;
+    using difference_type = std::ptrdiff_t;
+    using pointer = T*;
+    using const_pointer = const T*;
+    using reference = T&;
+    using const_reference = const T&;
+    using iterator = T*;
+    using const_iterator = const T*;
+
+    constexpr span() noexcept : ptr_(nullptr), size_(0) {}
+    constexpr span(pointer ptr, size_type count) noexcept : ptr_(ptr), size_(count) {}
+    constexpr span(pointer first, pointer last) noexcept : ptr_(first), size_(static_cast<size_type>(last - first)) {}
+
+    template <size_t N>
+    constexpr span(element_type (&arr)[N]) noexcept : ptr_(arr), size_(N) {}
+
+    template <typename Container, typename = std::enable_if_t<!std::is_same_v<std::decay_t<Container>, span>>>
+    constexpr span(Container& cont) : ptr_(cont.data()), size_(cont.size()) {}
+
+    template <typename Container, typename = std::enable_if_t<!std::is_same_v<std::decay_t<Container>, span>>>
+    constexpr span(const Container& cont) : ptr_(cont.data()), size_(cont.size()) {}
+
+    template <typename OtherT, size_t OtherExtent,
+              typename = std::enable_if_t<std::is_convertible_v<OtherT(*)[], element_type(*)[]>>>
+    constexpr span(const span<OtherT, OtherExtent>& other) noexcept : ptr_(other.data()), size_(other.size()) {}
+
+    constexpr pointer data() const noexcept { return ptr_; }
+    constexpr size_type size() const noexcept { return size_; }
+    constexpr size_type size_bytes() const noexcept { return size_ * sizeof(element_type); }
+    [[nodiscard]] constexpr bool empty() const noexcept { return size_ == 0; }
+
+    constexpr reference operator[](size_type idx) const { return ptr_[idx]; }
+    constexpr reference front() const { return ptr_[0]; }
+    constexpr reference back() const { return ptr_[size_ - 1]; }
+
+    constexpr iterator begin() const noexcept { return ptr_; }
+    constexpr iterator end() const noexcept { return ptr_ + size_; }
+
+    constexpr span<element_type> subspan(size_type offset, size_type count = dynamic_extent) const {
+        if (offset > size_) count = 0;
+        else if (count == dynamic_extent || offset + count > size_) count = size_ - offset;
+        return span<element_type>(ptr_ + offset, count);
+    }
+
+    constexpr span<element_type> first(size_type count) const { return subspan(0, count); }
+    constexpr span<element_type> last(size_type count) const { return subspan(size_ - count, count); }
+
+private:
+    pointer ptr_{nullptr};
+    size_type size_{0};
+};
+
+template <typename T, size_t N>
+span(T (&)[N]) -> span<T, N>;
+
+template <typename Container>
+span(Container&) -> span<typename Container::value_type>;
+
+template <typename Container>
+span(const Container&) -> span<const typename Container::value_type>;
+}
+#endif

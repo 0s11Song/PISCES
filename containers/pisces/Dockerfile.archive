@@ -1,0 +1,86 @@
+ARG BASE_IMAGE=pisces:latest
+FROM ${BASE_IMAGE} AS archive_builder
+USER root
+ARG BUILD_JOBS=8
+ARG CUDA_ARCHS="60 61 70 75 80 86"
+ARG CUDA_PTX_ARCH=86
+ENV PATH="/opt/psrsoft/bin:${PATH}" \
+    LD_LIBRARY_PATH="/opt/psrsoft/lib:${LD_LIBRARY_PATH}" \
+    PKG_CONFIG_PATH=/opt/psrsoft/lib/pkgconfig \
+    TEMPO=/opt/tempo
+RUN apt-get update && apt-get install -y --no-install-recommends swig && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build-psrsoft
+ADD psrchive.tar /build-psrsoft/psrchive/
+ADD epsic.tar /build-psrsoft/psrchive/Util/epsic/
+RUN cd psrchive && ./bootstrap && \
+    ./configure --prefix=/opt/psrsoft --enable-shared --disable-static --disable-python CFLAGS=-O2 CXXFLAGS=-O2 && \
+    make -j${BUILD_JOBS} && make install
+
+COPY psrchive-topocentric.patch /build-psrsoft/
+RUN cd psrchive && patch -p1 < ../psrchive-topocentric.patch && \
+    make -j${BUILD_JOBS} && make install
+
+# Use the active Python ABI. The system's python3-config can refer to Python 3.8.
+RUN mkdir -p /opt/psrsoft/python && cd psrchive/More/python && \
+    swig -python -c++ -I../../local_include -I../.. -DHAVE_CONFIG_H psrchive.i && \
+    python_include=$(python3 -c 'import sysconfig; print(sysconfig.get_path("include"))') && \
+    suffix=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))') && \
+    g++ -O2 -shared -fPIC -std=c++17 -DHAVE_CONFIG_H -I../.. -I../../local_include \
+        -I../../Util/epsic/src -I../../Util/epsic/src/util -I../../Util/epsic/src/true_math \
+        -I"$python_include" -I$(python3 -c 'import numpy; print(numpy.get_include())') \
+        -o "/opt/psrsoft/python/_psrchive$suffix" psrchive_wrap.cxx \
+        -L/opt/psrsoft/lib -lpsrmore -lpsrbase -lpsrutil -lepsic && \
+    cp psrchive.py /opt/psrsoft/python/ && \
+    PYTHONPATH=/opt/psrsoft/python python3 -c 'import psrchive; assert callable(psrchive.Archive_load)' && \
+    cd /build-psrsoft && rm -rf psrchive
+
+ADD dspsr.tar.gz /build-psrsoft/dspsr/
+ADD gtest.tar /build-psrsoft/dspsr/resources/gtest/
+# CUDA 11.3 provides segmented radix sort for the same floating-point keys.
+RUN cd dspsr && \
+    cp /opt/psrsoft/share/aclocal/* config/ && \
+    sh config/formats.sh && \
+    sed -i 's/git describe --always --dirty --match .NOT A TAG./cat SOURCE_REVISION/' config/Makefile.am && \
+    if [ ! -f /usr/local/cuda/include/cub/device/device_segmented_sort.cuh ]; then \
+        sed -i -e 's/device_segmented_sort\.cuh/device_segmented_radix_sort.cuh/' \
+            -e 's/DeviceSegmentedSort::SortKeys(/DeviceSegmentedRadixSort::SortKeys(/' \
+            -e 's/d_chanpol_end_offset, stream);/d_chanpol_end_offset, 0, 32, stream);/' \
+            Signal/General/RescaleMedianMadCalculatorCUDA.cu; \
+    fi && \
+    autoreconf --install --force && \
+    gencode="$(for arch in $CUDA_ARCHS; do printf '%s ' "-gencode arch=compute_${arch},code=sm_${arch}"; done) -gencode arch=compute_${CUDA_PTX_ARCH},code=compute_${CUDA_PTX_ARCH}" && \
+    LIBRARY_PATH=/usr/local/cuda/lib64/stubs ./configure --prefix=/opt/psrsoft \
+        --enable-shared --disable-static --disable-python \
+        --with-cuda-dir=/usr/local/cuda --with-cuda-include-dir=/usr/local/cuda/include \
+        CUDA_NVCC_FLAGS="$gencode" CFLAGS=-O2 CXXFLAGS=-O2 && \
+    LIBRARY_PATH=/usr/local/cuda/lib64/stubs make -j${BUILD_JOBS} && make install && \
+    mkdir -p /opt/psrsoft/share/dspsr && \
+    cp SOURCE_REVISION /opt/psrsoft/share/dspsr/ && \
+    /usr/local/cuda/bin/cuobjdump --list-elf /opt/psrsoft/lib/libdspsr.so > /opt/psrsoft/share/dspsr/cubin-list.txt && \
+    for arch in $CUDA_ARCHS; do grep -q "sm_${arch}" /opt/psrsoft/share/dspsr/cubin-list.txt || exit 1; done && \
+    /usr/local/cuda/bin/cuobjdump --list-ptx /opt/psrsoft/lib/libdspsr.so > /opt/psrsoft/share/dspsr/ptx-list.txt && \
+    grep -q 'PTX file' /opt/psrsoft/share/dspsr/ptx-list.txt && \
+    cd .. && rm -rf dspsr
+
+RUN python3 -m pip install --no-deps --target /opt/psrsoft/python clfd==1.0.1 && \
+    mv /opt/psrsoft/python/bin/clfd /opt/psrsoft/bin/ && \
+    rm -rf /opt/psrsoft/include /opt/psrsoft/share/aclocal /opt/psrsoft/lib/pkgconfig && \
+    find /opt/psrsoft/lib -name '*.la' -delete
+
+FROM ${BASE_IMAGE} AS archive_runtime
+COPY --from=archive_builder /opt/psrsoft /opt/psrsoft
+ENV PATH="/opt/psrsoft/bin:${PATH}" \
+    LD_LIBRARY_PATH="/opt/psrsoft/lib:${LD_LIBRARY_PATH}" \
+    PYTHONPATH="/opt/psrsoft/python:${PYTHONPATH}"
+RUN dspsr -h >/dev/null && pdmp -h >/dev/null && pam -h >/dev/null && psradd -h >/dev/null && \
+    python3 -c 'import psrchive, clfd; assert callable(psrchive.Archive_load)' && \
+    clfd --help >/dev/null
+
+FROM archive_runtime
+COPY pipeline/ /opt/pisces/pipeline/
+RUN --mount=type=bind,source=astroflow-wheels,target=/tmp/astroflow-wheels,readonly \
+    bash /tmp/astroflow-wheels/install.sh
+RUN python3 /opt/pisces/pipeline/pisces_pipeline.py --help | grep -q -- --fold-dspsr && \
+    python3 /opt/pisces/pipeline/pisces_pipeline_coherent.py --help | grep -q -- --fold-dspsr

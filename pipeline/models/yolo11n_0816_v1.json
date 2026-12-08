@@ -1,0 +1,31 @@
+{
+  "sha256_pt": "d4305e273fec6f5733f3c0a823fa5275064b015d549fda26529e0b1b8f59c124",
+  "sha256_onnx": "817a19dac4f0dceb5b9858d25b13adb96ca586766fcc0845c97e8e354dd252c5",
+  "bytes": 10422171,
+  "torch": "2.6.0+cu118",
+  "ultralytics": "8.3.167",
+  "onnx": "1.17.0",
+  "opset": 17,
+  "fp32": true,
+  "source_model": "yolo11n_0816_v1.pt",
+  "reference_image": "pulsar-gpu:21cma",
+  "reference_path": "/code/astroflow/yolo11n_0816_v1.pt",
+  "export_args": {
+    "format": "onnx",
+    "imgsz": 512,
+    "opset": 17,
+    "dynamic": true,
+    "simplify": false,
+    "nms": false,
+    "batch": 1,
+    "device": "cpu",
+    "half": false
+  },
+  "input": "RGB NCHW float32 divided by 255, 512 x 512 pixels",
+  "output": "[batch, 5, 5376]: center_x, center_y, width, height and single-class score",
+  "runtime": "onnxruntime==1.20.1 CPUExecutionProvider",
+  "embedded_export_license": "AGPL-3.0 License (https://ultralytics.com/license)",
+  "embedded_class_names": {
+    "0": "object"
+  }
+}
