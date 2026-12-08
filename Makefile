@@ -2,7 +2,7 @@ CXX ?= g++
 CC ?= gcc
 CUDA_PATH ?= /usr/local/cuda
 NVCC ?= $(CUDA_PATH)/bin/nvcc
-PRESTO_PATH ?= $(if $(PRESTO),$(PRESTO),$(CURDIR)/dependencies/PrestoZL)
+PRESTO_PATH ?= $(CURDIR)/vendor/presto_core
 
 CXXFLAGS := -O3 -std=c++17 -Wall -Wextra -fopenmp -I./include -I$(CUDA_PATH)/include
 CFLAGS := -O3 -std=gnu11 -Wall -Wextra -Werror=implicit-function-declaration -fopenmp -fPIC
@@ -32,9 +32,25 @@ COMMON_OBJS := $(COMMON_SRCS:src/%.cpp=build/%.o)
 CUDA_SRCS := src/cuda_common.cu src/iqrm_gpu.cu src/rfi_preprocess.cu src/dedisp_kernel.cu src/fold_kernel.cu
 CUDA_OBJS := $(CUDA_SRCS:src/%.cu=build/%.o)
 
-BINS := bin/calc_dmlist bin/pulsar_dedisp bin/pulsar_fold bin/prepfoldzz bin/accelsearch_cu_list
+BINS := bin/calc_dmlist bin/pulsar_dedisp bin/pulsar_fold bin/prepfoldzz bin/accelsearch_cu_list bin/prepfold
 
 all: $(BINS) lib/libsinglepulse_fft.so
+
+# Build the bundled CPU library before any CUDA executable links against it.
+PRESTO_CORE_SOURCES := $(wildcard $(PRESTO_PATH)/src/*.c $(PRESTO_PATH)/include/*.h) $(PRESTO_PATH)/src/Makefile
+$(PRESTO_PATH)/lib/libpresto.so: $(PRESTO_CORE_SOURCES)
+	$(MAKE) -C $(PRESTO_PATH)/src libpresto
+
+lib/libpresto.so: $(PRESTO_PATH)/lib/libpresto.so
+	@mkdir -p lib
+	cp $< $@
+
+$(PRESTO_PATH)/bin/prepfold: $(PRESTO_CORE_SOURCES) $(PRESTO_PATH)/lib/libpresto.so
+	$(MAKE) -C $(PRESTO_PATH)/src prepfold
+
+bin/prepfold: $(PRESTO_PATH)/bin/prepfold
+	@mkdir -p bin
+	ln -sfn $(abspath $<) $@
 
 lib/libsinglepulse_fft.so: src/singlepulse_fft.c lib/libpresto.so $(wildcard $(PRESTO_PATH)/include/*.h)
 	$(CC) $(CFLAGS) -ffast-math -I$(PRESTO_PATH)/include -shared $< -o $@ -L./lib -lpresto -lm -Wl,--disable-new-dtags,-rpath,'$$ORIGIN'
@@ -51,11 +67,11 @@ bin/calc_dmlist: $(COMMON_OBJS) tools/calc_dmlist.cpp
 	@mkdir -p bin
 	$(CXX) $(CXXFLAGS) tools/calc_dmlist.cpp $(COMMON_OBJS) -o $@ $(LDFLAGS)
 
-bin/pulsar_dedisp: $(COMMON_OBJS) $(CUDA_OBJS) build/barycentric.o src/pulsar_dedisp.cpp
+bin/pulsar_dedisp: $(COMMON_OBJS) $(CUDA_OBJS) build/barycentric.o src/pulsar_dedisp.cpp lib/libpresto.so
 	@mkdir -p bin
 	$(CXX) $(CXXFLAGS) src/pulsar_dedisp.cpp $(COMMON_OBJS) $(CUDA_OBJS) build/barycentric.o -o $@ $(LDFLAGS) -L./lib -lpresto -lfftw3f -lgsl -lgslcblas -Wl,--disable-new-dtags,-rpath,'$$ORIGIN/../lib'
 
-bin/pulsar_fold: $(COMMON_OBJS) $(CUDA_OBJS) build/barycentric.o src/pulsar_fold.cpp
+bin/pulsar_fold: $(COMMON_OBJS) $(CUDA_OBJS) build/barycentric.o src/pulsar_fold.cpp lib/libpresto.so
 	@mkdir -p bin
 	$(CXX) $(CXXFLAGS) src/pulsar_fold.cpp $(COMMON_OBJS) $(CUDA_OBJS) build/barycentric.o -o $@ $(LDFLAGS) -L./lib -lpresto -lfftw3f -lgsl -lgslcblas -Wl,--disable-new-dtags,-rpath,'$$ORIGIN/../lib'
 

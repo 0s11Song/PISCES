@@ -109,7 +109,7 @@ SO      = ../lib/libcoherent_search.so
 # so these two programs are built in GPU=1
 # configurations (the search itself may still run on the CPU with no --gpu).
 PREP_C_SRCS = backend_common psrfits sigproc_fb zerodm mask prepsubband_cmd \
-              ioinf misc_utils chkio barycenter clipping dispersion vectors \
+              ioinf misc_utils chkio barycenter observatories clipping dispersion vectors \
               range_parse transpose cldj djcl sorter median birdzap
 PREP_OBJS = $(addprefix presto_,$(addsuffix .o,$(PREP_C_SRCS))) $(PREP_CUDA_OBJ)
 PREP_BINS = ../bin/prep_coherent_search
@@ -130,7 +130,7 @@ $(SO): $(COMMON_OBJ) $(GPU_OBJ)
 
 PREP_COMMON = prep_search.o prep_cli.o prep_dedisp.o $(PREP_OBJS)
 PREP_LDFLAGS = $(LDFLAGS)
-PREP_LDLIBS = -lcfitsio -lglib-2.0 -lstdc++ -lmvec
+PREP_LDLIBS = -lerfa -lcfitsio -lglib-2.0 -lstdc++ -lmvec
 
 ../bin/prep_coherent_search: prep_main.o $(PREP_COMMON) $(COMMON_OBJ) $(GPU_OBJ)
 	$(CC) $(PREP_LDFLAGS) -o $@ $^ $(LDLIBS) $(PREP_LDLIBS)

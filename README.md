@@ -27,30 +27,42 @@ snapshot; the builder also supports externally supplied compatible source.
 Build on Linux with NVIDIA Docker support (Docker, NVIDIA Container Toolkit,
 Bash, rsync and git). The default container uses CUDA 11.3.1 and Python 3.10.
 
-The following separately supplied dependencies are required:
+PISCES includes a small, source-built PRESTO CPU core under
+`vendor/presto_core/`: candidate statistics and refinement, FFT and
+barycentric routines, DAT folding, and the Python sifting interfaces. This
+preserves the numerical behavior of the algorithms used by PISCES without
+requiring a separate PrestoZL or PRESTO checkout. The core is not a complete
+standalone PRESTO distribution.
+
+Barycentric correction uses ERFA in-process, including the raw-data
+CoherentSearch entry point. Neither the core nor the search pipeline
+requires the legacy TEMPO program or its ephemeris installation.
+PISCES folds candidates using explicit search-derived spin parameters;
+existing polycos remain supported. The legacy `prepfold -par/-timing`
+polyco-generation mode is retained and requires an optional, separately
+installed TEMPO only when invoked. Alternatively, generate timing polycos
+with a separate PRESTO/TEMPO2 installation. The optional PSRCHIVE archive layer
+uses a small static site table with its historical `TEMPO` configuration
+interface, not the TEMPO executable.
+
+The following dependencies are supplied separately:
 
 | Component | Build variable | Default source location |
 |---|---|---|
-| PISCES-compatible PrestoZL (C/Python source, headers and runtime data) | `PISCES_PRESTO_SOURCE` | `dependencies/PrestoZL` |
-| TEMPO source and ephemerides | `PISCES_TEMPO_SOURCE` | `dependencies/tempo` |
-| Multi source and trained weights | `PISCES_MULTI_SOURCE` | `$PISCES_PRESTO_SOURCE/docker_code/Multi` |
+| Multi source and trained weights | `PISCES_MULTI_SOURCE` | `dependencies/Multi` |
 | PSRCHIVE source with epsic (optional archive layer) | `PISCES_PSRCHIVE_SOURCE` | `dependencies/psrchive` |
 | DSPSR source with gtest (optional archive layer) | `PISCES_DSPSR_SOURCE` | `dependencies/dspsr` |
 
-Provide the compatible PrestoZL checkout used by PISCES, rather than assuming
-an arbitrary PRESTO version provides the same headers/API. Multi needs both
+Multi is an independent inference dependency and needs both
 `trained_model/denoise_model.pth` and
-`trained_model/weight_0.9954_0.9830.pth`. PrestoZL and Multi are not redistributed
-in this source snapshot. See `THIRD_PARTY_NOTICES.txt` for source provenance.
+`trained_model/weight_0.9954_0.9830.pth`. Multi is not redistributed in this source snapshot. See `THIRD_PARTY_NOTICES.txt` for source provenance.
 
 ### Build the container
 
-Set the paths to the compatible dependency checkouts:
+Set the path to the independent Multi source checkout:
 
 ```bash
-export PISCES_PRESTO_SOURCE=/path/to/PrestoZL
-export PISCES_TEMPO_SOURCE=/path/to/tempo
-export PISCES_MULTI_SOURCE="$PISCES_PRESTO_SOURCE/docker_code/Multi"
+export PISCES_MULTI_SOURCE=/path/to/Multi
 
 # Optional: verify the dependency staging and production patches without Docker.
 PISCES_STAGE_ONLY=1 bash containers/pisces/build.sh
@@ -61,7 +73,11 @@ BUILD_JOBS=4 PISCES_IMAGE=pisces:cuda11.3.1 bash containers/pisces/build.sh
 
 The default native CUDA architectures are SM60/61/70/75/80/86, with compute_86
 PTX. The build downloads the pinned Python packages; optionally provide the
-matching offline wheels under `containers/pisces/astroflow-wheels/`.
+matching offline wheels via `PISCES_WHEELS_DIR`. AstroFlow runtime wheels
+can be supplied under `containers/pisces/astroflow-wheels/`.
+The native CPU core also supports optional local FFTW wisdom generation:
+run `makewisdom` in its `lib/` directory with `PRESTO` pointing to the
+core. Machine-specific wisdom files are not included in the source release.
 For cuFFTDx on CUDA 11, prepare MathDx 25.06.0 and CUTLASS 3.9.0 with
 `tools/prepare_accel_cufftdx.sh`, or set `PISCES_CUFFTDX_ROOT` to the
 compatible headers. `PISCES_ACCEL_DX=1` requires these headers;
@@ -139,7 +155,7 @@ compiled binaries are deliberately excluded from this repository.
 
 ## Credits and source terms
 
-PISCES uses PRESTO/PrestoZL, TEMPO, the C implementation of CoherentSearch
+PISCES uses a bundled PRESTO-derived CPU core, ERFA, the C implementation of CoherentSearch
 and GAFFA/Warp-FFA, as well as Multi and AstroFlow models. The vendored
 components retain their original notices and license terms. See
 `THIRD_PARTY_NOTICES.txt`.

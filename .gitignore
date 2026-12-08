@@ -35,3 +35,5 @@ __pycache__/
 *.pfd
 *.pfd.*
 *.log
+
+!/vendor/presto_core/data/psrchive/obsys.dat

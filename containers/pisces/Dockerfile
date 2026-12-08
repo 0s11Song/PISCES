@@ -33,14 +33,14 @@ RUN curl -fsSL --retry 5 https://www.python.org/ftp/python/${PYTHON_VERSION}/Pyt
     python3 -m venv /opt/pipeline-venv
 
 ENV CUDA_HOME=/usr/local/cuda CUDA_PATH=/usr/local/cuda \
-    PRESTO=/opt/presto TEMPO=/opt/tempo PISCES_HOME=/opt/pisces \
+    PRESTO=/opt/presto PISCES_HOME=/opt/pisces \
     MULTI_DIR=/code/Multi WARP_GFFA_PYTHON=/opt/warp_gffa/python PYTHONPATH=/opt/warp_gffa/python \
     WARP_GFFA_LIB=/opt/warp_gffa/lib/libwarp_gffa.so \
     COHERENT_SEARCH_BIN=/opt/CoherentSearch_C/bin/coherent_search \
     PISCES_PREPFOLD=/opt/presto/bin/prepfold \
     PGPLOT_DIR=/usr/lib/pgplot5 PGPLOT_FONT=/usr/lib/pgplot5/grfont.dat \
     PGPLOT_BACKGROUND=white PGPLOT_FOREGROUND=black PGPLOT_DEV=/null
-ENV PATH="/opt/pipeline-venv/bin:/opt/pisces/bin:/opt/presto/bin:/opt/tempo/bin:/opt/CoherentSearch_C/bin:/usr/local/cuda/bin:${PATH}"
+ENV PATH="/opt/pipeline-venv/bin:/opt/pisces/bin:/opt/presto/bin:/opt/CoherentSearch_C/bin:/usr/local/cuda/bin:${PATH}"
 ENV LD_LIBRARY_PATH="/opt/pisces/lib:/opt/presto/lib:/opt/CoherentSearch_C/lib:/usr/local/cuda/lib64:${LD_LIBRARY_PATH}"
 
 RUN --mount=type=bind,source=wheels,target=/opt/wheels,readonly \
@@ -52,34 +52,21 @@ RUN --mount=type=bind,source=wheels,target=/opt/wheels,readonly \
     python3 -m pip install 'scipy==1.11.3' 'astropy==6.0.1' 'matplotlib==3.8.4' \
         'future==1.0.0' 'six==1.17.0' 'iqrm==0.2.0' 'cupy-cuda11x==13.6.0' \
         'PyYAML==6.0.2' 'tqdm==4.66.1' 'opencv-python-headless==4.10.0.84' \
-        'meson-python==0.17.1' 'meson==1.7.2' 'ninja==1.11.1.3' && \
-    python3 -m pip install --no-build-isolation 'pyslalib==1.0.10'
+        'meson-python==0.17.1' 'meson==1.7.2' 'ninja==1.11.1.3'
 
 COPY presto/ /opt/presto/
-COPY pisces/tools/fix_presto_fftw_link.py /tmp/fix_presto_fftw_link.py
-RUN python3 /tmp/fix_presto_fftw_link.py /opt/presto && \
-    mkdir -p /opt/presto/bin /opt/presto/lib && \
-    make -C /opt/presto/src cleaner && \
-    make -C /opt/presto/src -j${BUILD_JOBS} libpresto && \
-    make -C /opt/presto/src -j${BUILD_JOBS} realfft rednoise zapbirds prepfold accelsearch && \
+RUN make -C /opt/presto/src -j${BUILD_JOBS} all && \
     python3 -m pip install --no-build-isolation --no-deps /opt/presto
-
-COPY tempo/ /opt/tempo/
-RUN cd /opt/tempo && autoreconf --install && \
-    ./configure --prefix=/opt/tempo && make clean && \
-    make -j${BUILD_JOBS} && make install
 
 COPY mathdx/ /opt/mathdx/
 COPY pisces/ /opt/pisces/
 RUN --mount=type=bind,source=astroflow-wheels,target=/tmp/astroflow-wheels,readonly \
     bash /tmp/astroflow-wheels/install.sh
-RUN cp /opt/presto/lib/libpresto.so /opt/pisces/lib/ && \
-    gencode="$(for arch in ${CUDA_ARCHS}; do printf '%s ' "-gencode=arch=compute_${arch},code=sm_${arch}"; done) -gencode=arch=compute_${CUDA_PTX_ARCH},code=compute_${CUDA_PTX_ARCH}" && \
+RUN gencode="$(for arch in ${CUDA_ARCHS}; do printf '%s ' "-gencode=arch=compute_${arch},code=sm_${arch}"; done) -gencode=arch=compute_${CUDA_PTX_ARCH},code=compute_${CUDA_PTX_ARCH}" && \
     make -C /opt/pisces clean && \
     make -C /opt/pisces -j${BUILD_JOBS} CUDA_PATH=/usr/local/cuda \
         NVCC=/usr/local/cuda/bin/nvcc PRESTO_PATH=/opt/presto ACCEL_DX=${ACCEL_DX} \
-        NVCCFLAGS="-O3 -std=c++17 ${gencode} -Xcompiler -O3,-fopenmp,-Wall -I./include -I/usr/local/cuda/include" && \
-    ln -s /opt/presto/bin/prepfold /opt/pisces/bin/prepfold
+        NVCCFLAGS="-O3 -std=c++17 ${gencode} -Xcompiler -O3,-fopenmp,-Wall -I./include -I/usr/local/cuda/include"
 
 COPY coherent/ /opt/CoherentSearch_C/
 RUN make -C /opt/CoherentSearch_C clean && \

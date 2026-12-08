@@ -17,15 +17,24 @@ GAFFA / Warp-FFA
   The current modified C++, CUDA and Python Warp-FFA code is included.
   See vendor/warp_gffa/LICENSE.
 
-PrestoZL (external build dependency)
-  Base local Git revision: 70aac97c5822596625ef389656a297af1e8f8bb8
-  Use the compatible source checkout with its working-tree changes and
-  GPL notices; the Git revision alone does not reproduce the local changes.
-  Not redistributed in this snapshot.
+PRESTO CPU core (included)
+  Original project: https://github.com/scottransom/presto
+  Derived from the C/Python sources used in the local PrestoZL revision
+  70aac97c5822596625ef389656a297af1e8f8bb8, including local scientific
+  modifications. See vendor/presto_core/LICENSE (GPL).
+  The numerical routines, candidate structures and interfaces used by PISCES
+  are preserved; only the required sources and runtime data are bundled.
+  The legacy TEMPO barycentric implementation has been removed. The
+  original prepfold polyco-generation mode still works with an optionally
+  supplied TEMPO executable; it is not a build or blind-search dependency. Both PISCES and the bundled
+  CoherentSearch raw-data entry use the ERFA barycentric implementation.
+  This is a source subset, not the entire upstream PRESTO distribution.
 
-TEMPO (external build dependency)
+PSRCHIVE observatory compatibility data
   Upstream: https://git.code.sf.net/p/tempo/tempo
-  Local revision: aaf34c44ca1187bd92309a5b806bc865f07e731c
+  Source revision: aaf34c44ca1187bd92309a5b806bc865f07e731c
+  Only the static observatory-coordinate table obsys.dat is included.
+  No TEMPO executable, ephemerides or timing routines are installed.
 
 Multi (external dependency)
   Supply the compatible inference sources, configurations and trained

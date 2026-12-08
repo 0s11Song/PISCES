@@ -70,7 +70,6 @@ typedef struct PREPFOLDINFO {
 
 /* Some function definitions */
 
-int read_resid_rec(FILE * file, double *toa, double *obsf);
 
 int read_floats(FILE *file, float *data, int numpts, int numchan);
 /* This routine reads a numpts records of numchan each from */

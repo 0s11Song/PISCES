@@ -419,7 +419,8 @@ void spectra_info_to_inf(struct spectra_info *s, infodata * idata)
     idata->numonoff = 0;
     strcpy(idata->band, "Radio");
     pwd = getpwuid(geteuid());
-    strcpy(idata->analyzer, pwd->pw_name);
+    /* Containers often run under a numeric UID without a passwd entry. */
+    strcpy(idata->analyzer, pwd ? pwd->pw_name : "Unknown");
     strcpy(idata->observer, s->observer);
     if (s->summed_polns)
         sprintf(ctmp,

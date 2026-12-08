@@ -365,7 +365,7 @@ int prep_dedisp_main(int argc, char *argv[])
         delay_from_dm(maxdm, idata.freq + (idata.num_chan - 1) * idata.chan_wid);
     blocksperread = ((int) (BW_ddelay / idata.dt) / s.spectra_per_subint + 1);
     worklen = s.spectra_per_subint * blocksperread;
-    /* The number of topo to bary time points to generate with TEMPO */
+    /* The number of topo to bary time points to generate with ERFA */
     numbarypts = (int) (s.T * 1.1 / TDT + 5.5) + 1;
     
     // Identify the TEMPO observatory code

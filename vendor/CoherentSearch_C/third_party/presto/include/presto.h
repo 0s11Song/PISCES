@@ -1398,6 +1398,8 @@ double doppler(double freq_observed, double voverc);
   /* (in units of v/c) of voverc wrt the pulsar.            */
 
 
+int obs_coords(const char *itoacode, double xyz[3], char *obsname);
+
 void barycenter(double *topotimes, double *barytimes, \
 		double *voverc, long N, char *ra, char *dec, \
 		char *obs, char *ephem);

@@ -29,8 +29,8 @@ from presto_singlepulse_list import run_presto_singlepulse_list, add_singlepulse
 # Add current pipeline dir to path
 PIPELINE_DIR = os.path.dirname(os.path.abspath(__file__))
 PISCES_HOME = os.path.dirname(PIPELINE_DIR)
-DEFAULT_PRESTO = str(Path(PISCES_HOME) / "dependencies/PrestoZL")
-DEFAULT_MULTI_DIR = str(Path(os.environ.get("PRESTO", DEFAULT_PRESTO)) / "docker_code/Multi")
+DEFAULT_PRESTO = str(Path(PISCES_HOME) / "vendor/presto_core")
+DEFAULT_MULTI_DIR = str(Path(PISCES_HOME) / "dependencies/Multi")
 sys.path.insert(0, PIPELINE_DIR)
 
 from sifter import (

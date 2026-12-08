@@ -7,10 +7,13 @@ ARG CUDA_PTX_ARCH=86
 ENV PATH="/opt/psrsoft/bin:${PATH}" \
     LD_LIBRARY_PATH="/opt/psrsoft/lib:${LD_LIBRARY_PATH}" \
     PKG_CONFIG_PATH=/opt/psrsoft/lib/pkgconfig \
-    TEMPO=/opt/tempo
+    TEMPO=/opt/presto/data/psrchive
 RUN apt-get update && apt-get install -y --no-install-recommends swig && \
     rm -rf /var/lib/apt/lists/*
 
+# PSRCHIVE's observatory lookup uses the historical TEMPO site-table
+# interface. Only static site data are installed, not TEMPO software.
+RUN printf 'OBSYS /opt/presto/data/psrchive/obsys.dat\n' > "$TEMPO/tempo.cfg"
 WORKDIR /build-psrsoft
 ADD psrchive.tar /build-psrsoft/psrchive/
 ADD epsic.tar /build-psrsoft/psrchive/Util/epsic/
@@ -71,9 +74,11 @@ RUN python3 -m pip install --no-deps --target /opt/psrsoft/python clfd==1.0.1 &&
 
 FROM ${BASE_IMAGE} AS archive_runtime
 COPY --from=archive_builder /opt/psrsoft /opt/psrsoft
+COPY --from=archive_builder /opt/presto/data/psrchive /opt/presto/data/psrchive
 ENV PATH="/opt/psrsoft/bin:${PATH}" \
     LD_LIBRARY_PATH="/opt/psrsoft/lib:${LD_LIBRARY_PATH}" \
-    PYTHONPATH="/opt/psrsoft/python:${PYTHONPATH}"
+    PYTHONPATH="/opt/psrsoft/python:${PYTHONPATH}" \
+    TEMPO=/opt/presto/data/psrchive
 RUN dspsr -h >/dev/null && pdmp -h >/dev/null && pam -h >/dev/null && psradd -h >/dev/null && \
     python3 -c 'import psrchive, clfd; assert callable(psrchive.Archive_load)' && \
     clfd --help >/dev/null
