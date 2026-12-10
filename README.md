@@ -2,8 +2,8 @@
 
 PISCES is a CUDA-accelerated pulsar survey search pipeline for SIGPROC
 filterbank and search-mode PSRFITS observations. It combines RFI mitigation,
-DM planning and dedispersion, periodic and single-pulse search, candidate
-sifting, folding, and machine-learning classification.
+DM planning and dedispersion, periodic pulsar search, candidate sifting,
+folding, and machine-learning classification.
 
 ## Search engines
 
@@ -13,7 +13,6 @@ sifting, folding, and machine-learning classification.
   backend and constant-acceleration time-domain resampling.
 - Warp-FFA, with GPU quadratic time-domain resampling, fast folding and
   DM-batched search.
-- Hybrid CoherentSearch/FFA and a survey-specific CRAFTS entry point.
 - Native GPU folding, PRESTO DAT folding and Multi classification;
   optionally DSPSR, CLFD and PDMP archive folding.
 
@@ -73,8 +72,7 @@ BUILD_JOBS=4 PISCES_IMAGE=pisces:cuda11.3.1 bash containers/pisces/build.sh
 
 The default native CUDA architectures are SM60/61/70/75/80/86, with compute_86
 PTX. The build downloads the pinned Python packages; optionally provide the
-matching offline wheels via `PISCES_WHEELS_DIR`. AstroFlow runtime wheels
-can be supplied under `containers/pisces/astroflow-wheels/`.
+matching offline wheels via `PISCES_WHEELS_DIR`.
 The native CPU core also supports optional local FFTW wisdom generation:
 run `makewisdom` in its `lib/` directory with `PRESTO` pointing to the
 core. Machine-specific wisdom files are not included in the source release.
@@ -124,15 +122,8 @@ The default CoherentSearch acceleration interval is zero; nonzero bounds
 enable time-domain resampling. Omit `--da` to use DM-dependent adaptive
 acceleration steps, or supply an explicit fixed step.
 
-Additional entry points (each supports `--help`):
-
-- `pipeline/pisces_pipeline_ffa.py`: Warp-FFA; tune acceleration and period
-  bounds in a custom `--ffa-config` YAML (see `pipeline/ffa_config.yaml`).
-- `pipeline/pisces_pipeline_hybrid.py`: CoherentSearch + Warp-FFA with
-  `--split-period` and shared acceleration bounds.
-- `pipeline/pisces_pipeline_CRAFTS.py`: CRAFTS search policy.
-- `pipeline/pisces_pipeline.py --s`: additional single-pulse search
-  (`--sp-only` for a single-pulse-only run).
+For Warp-FFA, use `pipeline/pisces_pipeline_ffa.py`. Configure the period
+and acceleration ranges with `--ffa-config` (see `pipeline/ffa_config.yaml`).
 
 Use the archive-layer image with `--fold-dspsr` for optional archive folding.
 
@@ -147,15 +138,35 @@ PISCES_IMAGE=pisces:cuda11.3.1 PISCES_GPU=0 \
     bash containers/pisces/validate.sh /path/to/new_validation
 ```
 
-It exercises GPU runtime, nonzero acceleration resampling in CoherentSearch
-and Warp-FFA, FFT, Multi, single-pulse search, FFA, CoherentSearch, hybrid and
-raw folding. Review the generated report for failures before a survey run.
+It checks the GPU runtime, periodic-search backends, acceleration
+resampling, Multi classification, and folding. Review the generated report
+for failures before a survey run.
 The original research tests, benchmark reports, observation data and host
 compiled binaries are deliberately excluded from this repository.
 
-## Credits and source terms
+## Acknowledgements and references
 
-PISCES uses a bundled PRESTO-derived CPU core, ERFA, the C implementation of CoherentSearch
-and GAFFA/Warp-FFA, as well as Multi and AstroFlow models. The vendored
-components retain their original notices and license terms. See
-`THIRD_PARTY_NOTICES.txt`.
+PISCES builds on the following pulsar search and candidate classification
+software. We gratefully acknowledge their developers and contributors.
+
+- **Multi** ([source code](https://github.com/ifuqy/Multi)) — candidate
+  classification. Fu et al. (2025), *Improving pulsar search efficiency in
+  next-generation pulsar surveys with artificial intelligence*, MNRAS, 544,
+  4422–4433. [doi:10.1093/mnras/staf1952](https://doi.org/10.1093/mnras/staf1952).
+- **PRESTO** ([source code](https://github.com/scottransom/presto)) —
+  foundational pulsar search and folding routines. Ransom (2011),
+  [ASCL:1107.017](https://www.ascl.net/1107.017); Fourier-domain acceleration
+  search: [Ransom, Eikenberry & Middleditch (2002)](https://arxiv.org/abs/astro-ph/0204349);
+  jerk search: [Andersen & Ransom (2018)](https://ui.adsabs.harvard.edu/abs/2018ApJ...863L..13A/abstract).
+- **GAFFA** ([source code](https://github.com/lintian233/gaffa)) —
+  GPU fast-folding backend on which Warp-FFA is based.
+- **CoherentSearch.jl** ([source code](https://github.com/scottransom/CoherentSearch.jl)) —
+  original phase-coherent harmonic-summing search. Ransom (2026),
+  [*A Coherent Harmonic Summing Pulsar Search Code*](https://arxiv.org/abs/2610.11749).
+- **CoherentSearch_C** ([source code](https://github.com/zdj649150499/CoherentSearch_C)) —
+  C implementation of CoherentSearch, used as the basis for the modified
+  CoherentSearch backend in PISCES.
+
+The bundled components retain their original notices and license terms.
+See [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for source provenance
+and redistribution information.
