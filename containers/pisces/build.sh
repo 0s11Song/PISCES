@@ -59,7 +59,6 @@ if ! patch -d "$context_dir/multi" -p1 -R --forward --dry-run --batch < "$multi_
 fi
 cp "$bundle_dir/Dockerfile" "$context_dir/Dockerfile"
 cp "$bundle_dir"/*.py "$bundle_dir"/*.sh "$context_dir/container/"
-(cd "$context_dir" && find presto pisces warp coherent multi mathdx -type f -print0 | sort -z | xargs -0 sha256sum) > "$context_dir/container/source-sha256.txt"
 printf 'Building %s from filtered local source context (%s)\n' "$image" "$(du -sh "$context_dir" | cut -f1)"
 if [[ "${PISCES_STAGE_ONLY:-0}" == 1 ]]; then
     printf 'Source context staging passed (Docker build not run).\n'
