@@ -268,6 +268,96 @@ bool RawReader::read_gulp(size_t gulp_idx, void* h_buffer, float* h_weights) {
     return true;
 }
 
+bool RawReader::read_subint_calibration(size_t absolute, std::vector<float>& weights,
+                                        std::vector<float>& scales, std::vector<float>& offsets) {
+    const size_t nch = header_.nchans, npol = header_.npol;
+    weights.assign(nch, 1.0f);
+    scales.assign(npol * nch, 1.0f);
+    offsets.assign(npol * nch, 0.0f);
+    if (header_.file_type == FileType::PSRFITS && native_cache_) {
+        native_cache_->copy_calibration(absolute / header_.samppersubint, weights, scales, offsets);
+    } else if (header_.file_type == FileType::PSRFITS) {
+        long row = absolute / header_.samppersubint + 1;
+        if (col_freq_ && frequency_row_ != row && !header_.fchannel.empty()) {
+            std::vector<float> frequencies;
+            if (!read_calibration_fast(fits_ptr_, col_freq_, row, nch, 0.0f, frequencies)) return false;
+            for (size_t ch = 0; ch < nch; ++ch) {
+                if (std::abs(frequencies[ch] - header_.fchannel[ch]) > 1e-3) {
+                    std::cerr << "[RawReader] Time-varying DAT_FREQ is not supported\n";
+                    return false;
+                }
+            }
+            frequency_row_ = row;
+        }
+        if (!read_calibration_fast(fits_ptr_, col_wts_, row, nch, 1.0f, weights) ||
+            !read_calibration_fast(fits_ptr_, col_scl_, row, npol * nch, 1.0f, scales) ||
+            !read_calibration_fast(fits_ptr_, col_offs_, row, npol * nch, 0.0f, offsets)) {
+            std::cerr << "[RawReader] Invalid calibration columns at row " << row << '\n'; return false;
+        }
+        if (cache_writer_) cache_writer_->record_calibration(row - 1, weights, scales, offsets);
+    }
+    if (std::any_of(weights.begin(), weights.end(), [](float w) { return w < 0.0f; })) {
+        std::cerr << "[RawReader] Negative DAT_WTS\n";
+        return false;
+    }
+    return true;
+}
+
+/* Compute the same single-precision coefficients as the host uint8 path.
+   Only per-SUBINT calibration is done on the CPU; the GPU expands DATA. */
+static void fits_u8_coefficients(size_t nch, int planes, double zero_offset,
+                                 const std::vector<float>& weights, const std::vector<float>& scales,
+                                 const std::vector<float>& offsets, float* coeff) {
+    float* a = coeff;
+    float* b = coeff + nch;
+    float* c = coeff + 2 * nch;
+    for (size_t ch = 0; ch < nch; ++ch) {
+        const float w = weights[ch];
+        a[ch] = b[ch] = c[ch] = 0.0f;
+        if (!(w > 0.0f)) continue;
+        const float s0 = scales[ch], o0 = offsets[ch];
+        a[ch] = s0 * w;
+        if (planes == 2) {
+            const float s1 = scales[nch + ch], o1 = offsets[nch + ch];
+            b[ch] = s1 * w;
+            c[ch] = ((o0 - zero_offset * s0) + (o1 - zero_offset * s1)) * w;
+        } else {
+            c[ch] = (o0 - zero_offset * s0) * w;
+        }
+    }
+    std::copy(weights.begin(), weights.end(), coeff + 3 * nch);
+}
+
+bool RawReader::supports_fits_u8() const {
+    return header_.file_type == FileType::PSRFITS && header_.nbits == 8 && !header_.signed_samples;
+}
+
+FitsU8Layout RawReader::fits_u8_layout(size_t gulp_idx) const {
+    const int planes = (header_.pol_type == "AABB" || header_.pol_type == "AABBCRCI") ? 2 : 1;
+    return {header_.nchans, header_.npol, planes, header_.samppersubint,
+            int((header_.sample_offset + spans_[gulp_idx].sample_start) % header_.samppersubint)};
+}
+
+bool RawReader::read_fits_u8_gulp(size_t gulp_idx, uint8_t* raw, std::vector<float>& coefficients) {
+    if (!supports_fits_u8() || !raw || gulp_idx >= spans_.size()) return false;
+    const auto& span = spans_[gulp_idx];
+    const auto layout = fits_u8_layout(gulp_idx);
+    const size_t avail = std::min(span.padded_samples, header_.nsamples - span.sample_start);
+    const size_t stride = size_t(4) * layout.nchans;
+    coefficients.resize(((layout.first_sample + avail - 1) / layout.nsblk + 1) * stride);
+    std::vector<float> weights, scales, offsets;
+    for (size_t done = 0, row = 0; done < avail; ++row) {
+        const size_t absolute = header_.sample_offset + span.sample_start + done;
+        const size_t take = std::min(avail - done, size_t(layout.nsblk) - absolute % layout.nsblk);
+        if (!read_raw_span(span.sample_start + done, take, raw + done * bytes_per_sample_) ||
+            !read_subint_calibration(absolute, weights, scales, offsets)) return false;
+        fits_u8_coefficients(layout.nchans, layout.planes, header_.zero_offset,
+                             weights, scales, offsets, coefficients.data() + row * stride);
+        done += take;
+    }
+    return true;
+}
+
 bool RawReader::read_stokes_span(size_t start, size_t count, float* dst, uint8_t* valid) {
     const size_t nch = header_.nchans, npol = header_.npol;
     size_t avail = start < header_.nsamples ? std::min(count, header_.nsamples - start) : 0;
@@ -301,34 +391,9 @@ bool RawReader::read_stokes_span(size_t start, size_t count, float* dst, uint8_t
             : avail - done;
         raw_workspace_.resize(take * bytes_per_sample_);
         if (!read_raw_span(start + done, take, raw_workspace_.data())) return false;
-        std::vector<float> weights(nch, 1.0f), scales(npol * nch, 1.0f), offsets(npol * nch, 0.0f);
-        if (header_.file_type == FileType::PSRFITS && native_cache_) {
-            native_cache_->copy_calibration(absolute / header_.samppersubint, weights, scales, offsets);
-        } else if (header_.file_type == FileType::PSRFITS) {
-            long row = absolute / header_.samppersubint + 1;
-            if (col_freq_ && frequency_row_ != row && !header_.fchannel.empty()) {
-                std::vector<float> frequencies;
-                if (!read_calibration_fast(fits_ptr_, col_freq_, row, nch, 0.0f, frequencies)) return false;
-                for (size_t ch = 0; ch < nch; ++ch) {
-                    if (std::abs(frequencies[ch] - header_.fchannel[ch]) > 1e-3) {
-                        std::cerr << "[RawReader] Time-varying DAT_FREQ is not supported\n";
-                        return false;
-                    }
-                }
-                frequency_row_ = row;
-            }
-            if (!read_calibration_fast(fits_ptr_, col_wts_, row, nch, 1.0f, weights) ||
-                !read_calibration_fast(fits_ptr_, col_scl_, row, npol * nch, 1.0f, scales) ||
-                !read_calibration_fast(fits_ptr_, col_offs_, row, npol * nch, 0.0f, offsets)) {
-                std::cerr << "[RawReader] Invalid calibration columns at row " << row << '\n'; return false;
-            }
-            if (cache_writer_) cache_writer_->record_calibration(row - 1, weights, scales, offsets);
-        }
+        std::vector<float> weights, scales, offsets;
+        if (!read_subint_calibration(absolute, weights, scales, offsets)) return false;
         int planes = (header_.pol_type == "AABB" || header_.pol_type == "AABBCRCI") ? 2 : 1;
-        if (std::any_of(weights.begin(), weights.end(), [](float w) { return w < 0.0f; })) {
-            std::cerr << "[RawReader] Negative DAT_WTS\n";
-            return false;
-        }
 
         if (header_.nbits == 2 && nch % 4 == 0) {
             // A calibration row has only four possible values per channel and plane.
@@ -365,21 +430,13 @@ bool RawReader::read_stokes_span(size_t start, size_t count, float* dst, uint8_t
                 }
             }
         } else if (header_.nbits == 8 && !header_.signed_samples) {
+            std::vector<float> coefficients(4 * nch);
+            fits_u8_coefficients(nch, planes, header_.zero_offset, weights, scales, offsets,
+                                 coefficients.data());
+            const float* coeff_A = coefficients.data();
+            const float* coeff_B = coeff_A + nch;
+            const float* coeff_C = coeff_B + nch;
             if (planes == 2) {
-                std::vector<float> coeff_A(nch), coeff_B(nch), coeff_C(nch);
-                for (size_t ch = 0; ch < nch; ++ch) {
-                    float w = weights[ch];
-                    if (w < 0.0f) { std::cerr << "[RawReader] Negative DAT_WTS\n"; return false; }
-                    if (w > 0.0f) {
-                        float s0 = scales[ch], s1 = scales[nch + ch];
-                        float o0 = offsets[ch], o1 = offsets[nch + ch];
-                        coeff_A[ch] = s0 * w;
-                        coeff_B[ch] = s1 * w;
-                        coeff_C[ch] = ((o0 - header_.zero_offset * s0) + (o1 - header_.zero_offset * s1)) * w;
-                    } else {
-                        coeff_A[ch] = coeff_B[ch] = coeff_C[ch] = 0.0f;
-                    }
-                }
                 #pragma omp parallel for schedule(static)
                 for (size_t t = 0; t < take; ++t) {
                     const uint8_t* r_p0 = raw_workspace_.data() + (t * npol + 0) * nch;
@@ -394,18 +451,6 @@ bool RawReader::read_stokes_span(size_t start, size_t count, float* dst, uint8_t
                     }
                 }
             } else {
-                std::vector<float> coeff_A(nch), coeff_C(nch);
-                for (size_t ch = 0; ch < nch; ++ch) {
-                    float w = weights[ch];
-                    if (w < 0.0f) { std::cerr << "[RawReader] Negative DAT_WTS\n"; return false; }
-                    if (w > 0.0f) {
-                        float s0 = scales[ch], o0 = offsets[ch];
-                        coeff_A[ch] = s0 * w;
-                        coeff_C[ch] = (o0 - header_.zero_offset * s0) * w;
-                    } else {
-                        coeff_A[ch] = coeff_C[ch] = 0.0f;
-                    }
-                }
                 #pragma omp parallel for schedule(static)
                 for (size_t t = 0; t < take; ++t) {
                     const uint8_t* r_p0 = raw_workspace_.data() + (t * npol + 0) * nch;

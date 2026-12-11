@@ -812,8 +812,21 @@ static void transfer_pfd_header(prepfoldinfo *in, FILE *file, int writing)
 
 void write_prepfoldinfo(prepfoldinfo *in, char *filename)
 {
+    /* PRESTO show_pfd uses the stored device name to write its diagnostics.
+       Store only the basename so a moved PFD can be plotted in the current
+       directory.  Keep the full device path in memory for immediate plotting. */
+    const char *name = strrchr(filename, '/');
+    name = name ? name + 1 : filename;
+    size_t device_length = strlen(name) + sizeof(".ps/CPS");
+    char *device = malloc(device_length);
+    if (!device) { perror("Allocating PFD plot device"); exit(EXIT_FAILURE); }
+    snprintf(device, device_length, "%s.ps/CPS", name);
+    prepfoldinfo header = *in;
+    header.pgdev = device;
+
     FILE *outfile = chkfopen(filename, "wb");
-    transfer_pfd_header(in, outfile, 1);
+    transfer_pfd_header(&header, outfile, 1);
+    free(device);
     chkfwrite(in->dms, sizeof(double), in->numdms, outfile);
     chkfwrite(in->periods, sizeof(double), in->numperiods, outfile);
     chkfwrite(in->pdots, sizeof(double), in->numpdots, outfile);

@@ -116,6 +116,33 @@ __global__ void unpack_filterbank(const uint8_t* raw, float* out, size_t total) 
     const size_t ii = size_t(blockIdx.x)*blockDim.x+threadIdx.x;
     if (ii < total) out[ii] = decode_filterbank<NBITS,SIGNED>(raw,ii);
 }
+
+/* The host prepares the original FP32 coefficients for each SUBINT. Do
+   not contract multiplications and additions: match RawReader's rounding
+   before IQRM, Zero-DM and folding. Only AA/BB contribute for AABBCRCI. */
+__device__ float decode_fits_u8(const uint8_t* raw, const float* coeff,
+                                FitsU8Layout layout, size_t t, int ch) {
+    const size_t nc = layout.nchans;
+    const size_t row = (unsigned(t) + unsigned(layout.first_sample)) / unsigned(layout.nsblk);
+    const float* cal = coeff + row * 4 * nc;
+    if (!(cal[3 * nc + ch] > 0.f)) return 0.f;
+    const uint8_t* sample = raw + t * layout.npol * nc + ch;
+    float value = __fmul_rn(float(sample[0]), cal[ch]);
+    if (layout.planes == 2)
+        value = __fadd_rn(value, __fmul_rn(float(sample[nc]), cal[nc + ch]));
+    return __fadd_rn(value, cal[2 * nc + ch]);
+}
+
+__global__ void unpack_fits_u8(const uint8_t* raw, const float* coeff, float* out,
+                               FitsU8Layout layout, size_t nt, int* invalid) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= layout.nchans) return;
+    for (size_t t = blockIdx.y; t < nt; t += gridDim.y) {
+        const float value = decode_fits_u8(raw, coeff, layout, t, ch);
+        if (!isfinite(value)) atomicExch(invalid, 1);
+        out[t * layout.nchans + ch] = value;
+    }
+}
 __global__ void fft_peaks(const cufftComplex* fft,const float* stats,float* out,int nt,int nc,int first) {
     if(nt/2<=15) {if(!threadIdx.x)out[first+blockIdx.x]=0;return;}
     int c=blockIdx.x, nf=nt/2+1;float peak=0;
@@ -211,6 +238,9 @@ struct RfiPreprocessor::Impl {
     float *data=nullptr,*stats=nullptr,*time_mean=nullptr,*tile=nullptr,*sorted=nullptr,*top=nullptr;
     uint8_t* native_data=nullptr;
     size_t native_bytes=0;
+    float* fits_coeff=nullptr;
+    size_t fits_coeff_count=0;
+    int* fits_invalid=nullptr;
     float* replacement=nullptr;
     uint8_t *mask=nullptr,*zap=nullptr,*detector_mask=nullptr,*excluded=nullptr,
             *stat_mask=nullptr,*permanent=nullptr;
@@ -222,7 +252,7 @@ struct RfiPreprocessor::Impl {
         for(void* p:{(void*)data,(void*)stats,(void*)time_mean,(void*)tile,(void*)sorted,(void*)top,
                     (void*)mask,(void*)zap,(void*)detector_mask,(void*)excluded,(void*)stat_mask,
                     (void*)permanent,(void*)counts,(void*)replacement,(void*)fft,(void*)offsets,
-                    (void*)native_data,temp})
+                    (void*)native_data,(void*)fits_coeff,(void*)fits_invalid,temp})
             if(p)cudaFree(p);
     }
     void sort(int nt,int count) {
@@ -319,8 +349,7 @@ void RfiPreprocessor::process(float* values,size_t nt,float* transposed,size_t p
     process_loaded(values,nt,transposed,pitch);
 }
 
-/* The raw integer buffer is never expanded on the host. Calibration and
-   nonfinite float handling remain in RawReader for all other inputs. */
+/* The uncalibrated SIGPROC integer buffer is never expanded on the host. */
 void RfiPreprocessor::process_native(const uint8_t* values, size_t nt, int nbits,
                                      bool signed_samples, float* output,
                                      float* transposed, size_t pitch) {
@@ -350,6 +379,37 @@ void RfiPreprocessor::process_native(const uint8_t* values, size_t nt, int nbits
     default: throw std::invalid_argument("Unsupported native filterbank bit depth");
     }
     check(cudaGetLastError());
+    process_loaded(output,nt,transposed,pitch);
+}
+
+void RfiPreprocessor::process_fits_u8(const uint8_t* values, size_t nt, const FitsU8Layout& layout,
+                                    const std::vector<float>& coefficients, float* output,
+                                    float* transposed, size_t pitch) {
+    auto& p=*impl_;
+    if(nt<1 || nt>p.capacity) throw std::invalid_argument("Invalid RFI block length");
+    const size_t total=nt*p.nc, bytes=p.capacity*p.nc*layout.npol;
+    if (bytes>p.native_bytes) {
+        if (p.native_data) check(cudaFree(p.native_data));
+        p.native_data=nullptr;
+        check(cudaMalloc(&p.native_data,bytes));
+        p.native_bytes=bytes;
+    }
+    if (coefficients.size()>p.fits_coeff_count) {
+        if (p.fits_coeff) check(cudaFree(p.fits_coeff));
+        p.fits_coeff=nullptr;
+        check(cudaMalloc(&p.fits_coeff,coefficients.size()*sizeof(float)));
+        p.fits_coeff_count=coefficients.size();
+    }
+    if (!p.fits_invalid) check(cudaMalloc(&p.fits_invalid,sizeof(int)));
+    check(cudaMemcpy(p.native_data,values,total*layout.npol,cudaMemcpyHostToDevice));
+    check(cudaMemcpy(p.fits_coeff,coefficients.data(),coefficients.size()*sizeof(float),cudaMemcpyHostToDevice));
+    check(cudaMemset(p.fits_invalid,0,sizeof(int)));
+    const dim3 grid((p.nc+255)/256, std::min(nt,size_t(65535)));
+    unpack_fits_u8<<<grid,256>>>(p.native_data,p.fits_coeff,p.data,layout,nt,p.fits_invalid);
+    check(cudaGetLastError());
+    int invalid=0;
+    check(cudaMemcpy(&invalid,p.fits_invalid,sizeof(int),cudaMemcpyDeviceToHost));
+    if (invalid) throw std::runtime_error("Nonfinite calibrated intensity");
     process_loaded(output,nt,transposed,pitch);
 }
 
@@ -414,17 +474,19 @@ RfiGulpReader::RfiGulpReader(const ObsHeader& header,size_t gulp,const IqrmConfi
     nchan_(header.nchans),gulp_(gulp),nsamples_(header.nsamples),sink_gulps_(sink_gulps),
     reader_(header,gulp,0,writer),processor_(header.nchans,gulp,config,zap,iqrm,zerodm,writer!=nullptr),
     sink_(std::move(sink)),writer_(writer),nbits_(header.nbits),signed_samples_(header.signed_samples),
-    native_input_(false),calibrated_prefetch_(false),timing_(false) {
+    native_input_(false),fits_u8_input_(false),calibrated_prefetch_(false),timing_(false) {
     if(!reader_.open())throw std::runtime_error("Cannot open RFI input reader");
     const char* native_setting=std::getenv("PISCES_RFI_NATIVE_INPUT");
     const char* calibrated_setting=std::getenv("PISCES_RFI_CALIBRATED_PREFETCH");
     const char* timing_setting=std::getenv("RFI_TIMING_DEBUG");
     timing_=timing_setting && std::atoi(timing_setting)!=0;
-    /* The integer FILTERBANK has no row calibration or invalid samples.
-       Keep the float/validity path for PSRFITS, float caches and raw sinks. */
+    /* Keep the native width for integer FILTERBANK and unsigned 8-bit
+       PSRFITS. Raw sinks still require calibrated host samples. */
     native_input_=(!native_setting || std::atoi(native_setting)!=0) && !sink_ &&
         header.file_type==FileType::FILTERBANK && header.npol==1 &&
         header.nbits<=16 && header.zero_offset==0;
+    fits_u8_input_=(!native_setting || std::atoi(native_setting)!=0) && !sink_ && reader_.supports_fits_u8();
+    if (fits_u8_input_) std::cout << "PSRFITS: GPU uint8 polarization and calibration\n";
     /* Calibrated PSRFITS and float inputs can also read ahead when their
        cleaned output stays on the GPU. The reader retains all calibration. */
     calibrated_prefetch_=(!calibrated_setting || std::atoi(calibrated_setting)!=0) && !sink_;
@@ -438,7 +500,7 @@ RfiGulpReader::~RfiGulpReader() {
     const bool buffered=input_host_[0]!=nullptr;
     for(auto* ptr:input_host_) if(ptr) cudaFreeHost(ptr);
     if(timing_)
-        std::cout << "[rfi_timing] gulps=" << next_ << " native=" << native_input_
+        std::cout << "[rfi_timing] gulps=" << next_ << " native=" << native_input_ << " fits_u8=" << fits_u8_input_
                   << " read_ahead=" << buffered
                   << " read_s=" << read_seconds_ << " read_wait_s=" << read_wait_seconds_
                   << " process_s=" << process_seconds_ << '\n';
@@ -446,8 +508,10 @@ RfiGulpReader::~RfiGulpReader() {
 
 bool RfiGulpReader::read_input(size_t index) {
     const auto begin=std::chrono::steady_clock::now();
-    const bool ok=native_input_ ? reader_.read_gulp(index,input_host_[index%2]) :
-        reader_.read_stokes_gulp(index,reinterpret_cast<float*>(input_host_[index%2]));
+    const int slot=index%2;
+    const bool ok=fits_u8_input_ ? reader_.read_fits_u8_gulp(index,input_host_[slot],fits_coeff_[slot]) :
+        native_input_ ? reader_.read_gulp(index,input_host_[slot]) :
+        reader_.read_stokes_gulp(index,reinterpret_cast<float*>(input_host_[slot]));
     if(timing_) read_seconds_+=std::chrono::duration<double>(
         std::chrono::steady_clock::now()-begin).count();
     return ok;
@@ -457,10 +521,10 @@ bool RfiGulpReader::read_next(float* transposed, size_t pitch, size_t ring_sampl
     using Clock=std::chrono::steady_clock;
     const auto span = reader_.get_span(next_);
     const auto read_start=Clock::now();
-    const bool buffered=native_input_ || (transposed && calibrated_prefetch_);
+    const bool buffered=native_input_ || fits_u8_input_ || (transposed && calibrated_prefetch_);
     if(buffered) {
         if(!input_host_[0]) {
-            const size_t bytes=gulp_*(native_input_ ? reader_.get_raw_bytes_per_sample() :
+            const size_t bytes=gulp_*((native_input_ || fits_u8_input_) ? reader_.get_raw_bytes_per_sample() :
                                       size_t(nchan_)*sizeof(float));
             check(cudaHostAlloc(&input_host_[0],bytes,cudaHostAllocDefault));
             check(cudaHostAlloc(&input_host_[1],bytes,cudaHostAllocDefault));
@@ -487,7 +551,10 @@ bool RfiGulpReader::read_next(float* transposed, size_t pitch, size_t ring_sampl
     if (transposed) {
         const size_t offset = ring_samples ? span.sample_start % ring_samples : span.sample_start;
         float* destination = transposed + offset;
-        if(native_input_)
+        if(fits_u8_input_)
+            processor_.process_fits_u8(input_host_[next_%2],span.valid_samples,reader_.fits_u8_layout(next_),
+                                       fits_coeff_[next_%2],nullptr,destination,pitch);
+        else if(native_input_)
             processor_.process_native(input_host_[next_%2],span.valid_samples,nbits_,
                                       signed_samples_,nullptr,destination,pitch);
         else
@@ -501,7 +568,10 @@ bool RfiGulpReader::read_next(float* transposed, size_t pitch, size_t ring_sampl
                                    span.valid_samples * sizeof(float), nchan_,
                                    cudaMemcpyDeviceToDevice));
     } else {
-        if(native_input_)
+        if(fits_u8_input_)
+            processor_.process_fits_u8(input_host_[next_%2],span.valid_samples,reader_.fits_u8_layout(next_),
+                                       fits_coeff_[next_%2],raw_.data());
+        else if(native_input_)
             processor_.process_native(input_host_[next_%2],span.valid_samples,nbits_,
                                       signed_samples_,raw_.data());
         else
@@ -576,11 +646,12 @@ __device__ int cached_source_row(int t, int copied, int gulp, bool preprocess) {
 /* Decode only the current fold span and restore the recorded mask,
    replacement and Zero-DM arithmetic while transposing TF -> FT. Rows
    from lookahead use their own gulp metadata, including reflected rows. */
-template <int NBITS, bool SIGNED = false>
+template <int NBITS, bool SIGNED = false, bool FITS_U8 = false>
 __global__ void cached_fold_transpose(const uint8_t* data, float* out, int nc,
                                       int copied, int gulp, int padded,
                                       const uint8_t* masks, const float* replacements,
-                                      const float* means, float baseline) {
+                                      const float* means, float baseline,
+                                      const float* coeff, FitsU8Layout layout, int* invalid) {
     __shared__ float tile[32][33];
     const unsigned ntiles = (nc+31)/32;
     const unsigned ct = blockIdx.x%ntiles, tt = blockIdx.x/ntiles;
@@ -590,7 +661,12 @@ __global__ void cached_fold_transpose(const uint8_t* data, float* out, int nc,
             int source = cached_source_row(t+j,copied,gulp,masks!=nullptr);
             float value=0.f;
             if (source >= 0) {
-                value=decode_filterbank<NBITS,SIGNED>(data,size_t(source)*nc+c);
+                if constexpr (FITS_U8) {
+                    value=decode_fits_u8(data,coeff,layout,source,c);
+                    if (!isfinite(value)) atomicExch(invalid,1);
+                } else {
+                    value=decode_filterbank<NBITS,SIGNED>(data,size_t(source)*nc+c);
+                }
                 if (masks) {
                     const size_t g=source/size_t(gulp);
                     if (masks[g*nc+c]) value=replacements[g];
@@ -613,10 +689,13 @@ struct CachedRfiGulpReader::Impl {
     const NativeRfiCacheReader& cache;
     size_t gulp,nsamples,capacity,delay,row_bytes;
     int nc,nbits,device;
-    bool preprocess,zerodm,native,signed_samples;
+    bool preprocess,zerodm,native,fits_u8=false,signed_samples;
     std::unique_ptr<RawReader> calibrated;
     uint8_t *host[2]={},*d_data=nullptr,*d_masks=nullptr;
     float *d_replacements=nullptr,*d_means=nullptr;
+    float* d_coeff=nullptr;
+    int* d_invalid=nullptr;
+    std::vector<float> coeff[2];
     cudaEvent_t transferred[2]={};
     std::future<bool> prefetch;
     size_t prefetched_index=0;
@@ -640,6 +719,11 @@ struct CachedRfiGulpReader::Impl {
             calibrated=std::make_unique<RawReader>(header,gulp,delay,nullptr,&cache);
             calibrated->set_overlap_reuse(false);
             if (!calibrated->open()) throw std::runtime_error("Cannot open calibrated RAM cache reader");
+            fits_u8=(!native_setting || std::atoi(native_setting)!=0) && calibrated->supports_fits_u8();
+            if (fits_u8) {
+                nbits=8;
+                row_bytes=cache.row_bytes();
+            }
         }
         check(cudaGetDevice(&device));
     }
@@ -652,13 +736,18 @@ struct CachedRfiGulpReader::Impl {
             check(cudaEventCreateWithFlags(&transferred[i],cudaEventDisableTiming));
         }
         check(cudaMalloc(&d_data,capacity*row_bytes));
+        if (fits_u8) {
+            const size_t rows=capacity/calibrated->fits_u8_layout(0).nsblk+2;
+            check(cudaMalloc(&d_coeff,rows*4*nc*sizeof(float)));
+            check(cudaMalloc(&d_invalid,sizeof(int)));
+        }
         if (preprocess) {
             const size_t ngulps=(capacity-1)/gulp+1;
             check(cudaMalloc(&d_masks,ngulps*nc));
             check(cudaMalloc(&d_replacements,ngulps*sizeof(float)));
             if (zerodm) check(cudaMalloc(&d_means,capacity*sizeof(float)));
         }
-        std::cout << "[RFI cache] Folding input: " << (native ? "packed " : "calibrated ")
+        std::cout << "[RFI cache] Folding input: " << (fits_u8 ? "GPU calibrated native " : native ? "packed " : "calibrated ")
                   << nbits << "-bit, " << row_bytes << " bytes per spectrum; "
                   << (preprocess ? "replaying saved masks and replacement" : "no RFI")
                   << (zerodm ? " and Zero-DM mean" : "") << '\n';
@@ -666,7 +755,8 @@ struct CachedRfiGulpReader::Impl {
 
     ~Impl() {
         if (prefetch.valid()) prefetch.wait();
-        for (void* p : {(void*)d_data,(void*)d_masks,(void*)d_replacements,(void*)d_means})
+        for (void* p : {(void*)d_data,(void*)d_masks,(void*)d_replacements,(void*)d_means,
+                        (void*)d_coeff,(void*)d_invalid})
             if (p) cudaFree(p);
         for (int i=0; i<2; ++i) {
             if (transferred[i]) cudaEventDestroy(transferred[i]);
@@ -684,6 +774,7 @@ struct CachedRfiGulpReader::Impl {
             std::memcpy(host[slot],cache.native_data(start),std::min(avail,padded)*row_bytes);
             return true;
         }
+        if (fits_u8) return calibrated->read_fits_u8_gulp(index,host[slot],coeff[slot]);
         return calibrated->read_stokes_gulp(index,reinterpret_cast<float*>(host[slot]));
     }
 
@@ -698,6 +789,13 @@ struct CachedRfiGulpReader::Impl {
             if (prefetched_index!=index && !read_input(index)) return false;
         } else if (!read_input(index)) return false;
         check(cudaMemcpyAsync(d_data,host[slot],copied*row_bytes,cudaMemcpyHostToDevice,stream));
+        FitsU8Layout layout{};
+        if (fits_u8) {
+            layout=calibrated->fits_u8_layout(index);
+            check(cudaMemcpyAsync(d_coeff,coeff[slot].data(),coeff[slot].size()*sizeof(float),
+                                  cudaMemcpyHostToDevice,stream));
+            check(cudaMemsetAsync(d_invalid,0,sizeof(int),stream));
+        }
         check(cudaEventRecord(transferred[slot],stream));
 
         /* The next native slice or calibrated PSRFITS span is prepared on
@@ -721,8 +819,15 @@ struct CachedRfiGulpReader::Impl {
         const unsigned tiles=((nc+31)/32)*((padded+31)/32);
         const dim3 block(32,8);
 #define RESTORE(BITS,SIGNED) cached_fold_transpose<BITS,SIGNED><<<tiles,block,0,stream>>>(d_data,transposed,nc, \
-        int(copied),int(gulp),int(padded),d_masks,d_replacements,d_means,baseline)
-        switch (nbits) {
+        int(copied),int(gulp),int(padded),d_masks,d_replacements,d_means,baseline,nullptr,layout,nullptr)
+        if (fits_u8) {
+            cached_fold_transpose<8,false,true><<<tiles,block,0,stream>>>(d_data,transposed,nc,
+                int(copied),int(gulp),int(padded),d_masks,d_replacements,d_means,baseline,d_coeff,layout,d_invalid);
+            int invalid=0;
+            check(cudaMemcpyAsync(&invalid,d_invalid,sizeof(int),cudaMemcpyDeviceToHost,stream));
+            check(cudaStreamSynchronize(stream));
+            if (invalid) throw std::runtime_error("Nonfinite calibrated intensity");
+        } else switch (nbits) {
         case 1: RESTORE(1,false); break;
         case 2: RESTORE(2,false); break;
         case 4: RESTORE(4,false); break;

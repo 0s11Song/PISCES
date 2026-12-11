@@ -127,6 +127,16 @@ and acceleration ranges with `--ffa-config` (see `pipeline/ffa_config.yaml`).
 
 Use the archive-layer image with `--fold-dspsr` for optional archive folding.
 
+For unsigned 8-bit search-mode PSRFITS, the native input path transfers
+the original samples and applies calibration and polarization combination
+on the GPU, including native-memory-cache replay. It uses AA + BB for
+AABB/AABBCRCI and I for IQUV. The CPU reference path can be selected with
+`PISCES_RFI_NATIVE_INPUT=0`.
+
+Final native-fold PFD files store a portable plot basename. In the directory
+containing a moved PFD, use PRESTO's `show_pfd candidate.pfd -noxwin` or
+PISCES's `prepfoldzz --render-pfd candidate.pfd` to regenerate diagnostics.
+
 ### Verify a build
 
 Use the bundled executable smoke-validation script on an available GPU.

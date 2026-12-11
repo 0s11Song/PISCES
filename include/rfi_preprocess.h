@@ -22,6 +22,9 @@ public:
     void process_native(const uint8_t* values, size_t samples, int nbits,
                         bool signed_samples, float* output, float* transposed = nullptr,
                         size_t pitch = 0);
+    void process_fits_u8(const uint8_t* values, size_t samples, const FitsU8Layout& layout,
+                         const std::vector<float>& coefficients, float* output,
+                         float* transposed = nullptr, size_t pitch = 0);
     const std::vector<uint8_t>& detector_mask() const;
     const std::vector<uint8_t>& applied_mask() const;
     float replacement() const;
@@ -61,8 +64,9 @@ private:
     std::vector<float> raw_;
     std::vector<uint8_t> valid_;
     int nbits_;
-    bool signed_samples_, native_input_, calibrated_prefetch_, timing_;
+    bool signed_samples_, native_input_, fits_u8_input_, calibrated_prefetch_, timing_;
     uint8_t* input_host_[2] = {};
+    std::vector<float> fits_coeff_[2];
     std::future<bool> input_prefetch_;
     double read_seconds_=0, read_wait_seconds_=0, process_seconds_=0;
 };

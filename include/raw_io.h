@@ -13,6 +13,12 @@ struct GulpSpan {
     bool is_last = false;
 };
 
+/* Native unsigned 8-bit PSRFITS samples are [time][pol][channel]. Each
+   intersected SUBINT has four channel vectors: A, B, C and DAT_WTS. */
+struct FitsU8Layout {
+    int nchans, npol, planes, nsblk, first_sample;
+};
+
 class RawReader {
 public:
     RawReader(const ObsHeader& header, size_t gulp_size, size_t delay_samples,
@@ -39,6 +45,9 @@ public:
     // Calibrated, DAT_WTS-weighted Stokes I [time][channel].
     // Optional validity has the same shape; zero weight/padded samples are invalid.
     bool read_stokes_gulp(size_t gulp_idx, float* h_stokes_i, uint8_t* valid = nullptr);
+    bool supports_fits_u8() const;
+    FitsU8Layout fits_u8_layout(size_t gulp_idx) const;
+    bool read_fits_u8_gulp(size_t gulp_idx, uint8_t* raw, std::vector<float>& coefficients);
 
 private:
     ObsHeader header_;
@@ -68,6 +77,8 @@ private:
     size_t last_stokes_gulp_ = (size_t)-1;
     bool read_raw_span(size_t start, size_t count, uint8_t* dst);
     bool read_stokes_span(size_t start, size_t count, float* dst, uint8_t* valid);
+    bool read_subint_calibration(size_t absolute, std::vector<float>& weights,
+                                 std::vector<float>& scales, std::vector<float>& offsets);
 
     // Buffer for PSRFITS row reading when unaligned
     std::vector<uint8_t> fits_row_buffer_;
